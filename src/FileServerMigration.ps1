@@ -83,7 +83,7 @@ function Step-Check {
         [pscustomobject]@{
             Volumes = Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } |
                       Select-Object DriveLetter, FileSystemLabel, @{n='UsedGB';e={[math]::Round(($_.Size-$_.SizeRemaining)/1GB)}}
-            Shares  = Get-SmbShare | Where-Object { -not $_.Special -and $_.ShareType -eq 'FileSystemDirectory' } | Select-Object Name, Path
+            Shares  = Get-SmbShare | Where-Object { -not $_.Special -and $_.ShareType -eq 'FileSystemDirectory' -and $_.Name -ne 'print$' -and $_.Path -notmatch '^C:\\Windows' } | Select-Object Name, Path
             DFS     = (Get-WindowsFeature FS-DFS-Namespace, FS-DFS-Replication -ErrorAction SilentlyContinue | Where-Object Installed).Name -join ', '
             SMB1    = @(Get-SmbSession -ErrorAction SilentlyContinue | Where-Object { $_.Dialect -lt 2 }).Count
             GW      = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4DefaultGateway.NextHop
@@ -200,7 +200,7 @@ function Step-CopyStop {
 # ============================================================ STEP 3: SHARES
 function Get-OldShares {
     Invoke-On (OldServer) {
-        Get-SmbShare | Where-Object { -not $_.Special -and $_.ShareType -eq 'FileSystemDirectory' } | ForEach-Object {
+        Get-SmbShare | Where-Object { -not $_.Special -and $_.ShareType -eq 'FileSystemDirectory' -and $_.Name -ne 'print$' -and $_.Path -notmatch '^C:\\Windows' } | ForEach-Object {
             $acc = Get-SmbShareAccess -Name $_.Name | ForEach-Object { "$($_.AccountName)|$($_.AccessControlType)|$($_.AccessRight)" }
             [pscustomobject]@{
                 Name = $_.Name; Path = $_.Path; Description = $_.Description

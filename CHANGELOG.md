@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.0.1
+- Ignore the built-in print$ share and anything under C:\Windows (it was listed as a folder to copy)
+
 ## 1.0
 - Five tabs: Check, Copy, Shares, Verify, Cutover
 - Copy runs as a scheduled task on the new server, with progress and failed-file counts
