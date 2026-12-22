@@ -1,0 +1,441 @@
+#Requires -Version 5.1
+<#
+    File Server Migration Assistant
+    https://github.com/eqalbe/file-server-migration-assistant
+
+    Moves a Windows file server to a new server in five steps:
+        1. Check    compare the two servers and build the copy list
+        2. Copy     robocopy each data drive (runs as a scheduled task on the new server)
+        3. Shares   recreate the shares with the same permissions
+        4. Verify   compare shares, permissions, folder counts and file hashes
+        5. Cutover  checklist for swapping names and IPs
+
+    Run it on an admin PC with WinRM access to both servers.
+#>
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+[Windows.Forms.Application]::EnableVisualStyles()
+
+# ============================================================ STATE
+$script:Cred     = $null    # account used for remoting and for the copy task
+$script:CopyList = @()      # filled by Check: what to copy
+$script:OldIP    = ''
+$script:OldGW    = ''
+$OutDir = Join-Path $env:USERPROFILE 'Documents\FileServerMigration'
+New-Item $OutDir -ItemType Directory -Force | Out-Null
+
+# ============================================================ HELPERS
+function Log([string]$msg) { $logBox.AppendText("[$(Get-Date -Format HH:mm:ss)] $msg`r`n") }
+
+function OldServer { $txtOld.Text.Trim().ToUpper() }
+function NewServer { $txtNew.Text.Trim().ToUpper() }
+
+# Run a script block on a server (uses the signed-in account if there is one)
+function Invoke-On([string]$Computer, [scriptblock]$Script, [object[]]$Arguments = @()) {
+    $p = @{ ComputerName = $Computer; ScriptBlock = $Script; ArgumentList = $Arguments; ErrorAction = 'Stop' }
+    if ($script:Cred) { $p.Credential = $script:Cred }
+    Invoke-Command @p
+}
+
+# Run some work with a wait cursor and a friendly error message
+function Busy([scriptblock]$Work) {
+    if (-not (OldServer) -or -not (NewServer)) { [void][Windows.Forms.MessageBox]::Show('Enter the old and new server names first.'); return }
+    $form.Cursor = 'WaitCursor'; [Windows.Forms.Application]::DoEvents()
+    try   { & $Work }
+    catch { Log "ERROR: $($_.Exception.Message)"; [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Something went wrong') }
+    finally { $form.Cursor = 'Default' }
+}
+
+# Put rows in a grid and colour them by their Status column
+function Show-Rows($grid, $rows) {
+    $dt = New-Object System.Data.DataTable
+    $rows = @($rows | Where-Object { $_ })
+    $skip = 'PSComputerName','RunspaceId','PSShowComputerName'
+    if ($rows.Count) {
+        $names = $rows[0].PSObject.Properties.Name | Where-Object { $_ -notin $skip }
+        foreach ($n in $names) { [void]$dt.Columns.Add($n) }
+        foreach ($r in $rows) { $dr = $dt.NewRow(); foreach ($n in $names) { $dr[$n] = [string]$r.$n }; $dt.Rows.Add($dr) }
+    }
+    $grid.DataSource = $dt
+    $grid.AutoResizeColumns()
+}
+function Paint-Status($grid) {
+    if (-not $grid.Columns.Contains('Status')) { return }
+    foreach ($row in $grid.Rows) {
+        $row.DefaultCellStyle.BackColor = switch -Regex ([string]$row.Cells['Status'].Value) {
+            '^(FAIL|ERROR|Missing|No |Not enough|DONE WITH)' { [Drawing.Color]::FromArgb(248,215,218); break }
+            '^(OK|PASS|DONE|Ready|Already)'                  { [Drawing.Color]::FromArgb(212,237,218); break }
+            '^(WARN|COPYING|Not started|DFS)'                { [Drawing.Color]::FromArgb(255,243,205); break }
+            default                                   { [Drawing.Color]::White }
+        }
+    }
+}
+
+# Quote a path for robocopy only if it has spaces (and never end a quoted path with \)
+function Q([string]$p) { if ($p -match ' ') { '"' + $p.TrimEnd('\') + '"' } else { $p } }
+
+# ============================================================ STEP 1: CHECK
+function Step-Check {
+    $old = OldServer; $new = NewServer
+    Log "Checking $old and $new ..."
+
+    $o = Invoke-On $old {
+        [pscustomobject]@{
+            Volumes = Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } |
+                      Select-Object DriveLetter, FileSystemLabel, @{n='UsedGB';e={[math]::Round(($_.Size-$_.SizeRemaining)/1GB)}}
+            Shares  = Get-SmbShare | Where-Object { -not $_.Special -and $_.ShareType -eq 'FileSystemDirectory' } | Select-Object Name, Path
+            DFS     = (Get-WindowsFeature FS-DFS-Namespace, FS-DFS-Replication -ErrorAction SilentlyContinue | Where-Object Installed).Name -join ', '
+            SMB1    = @(Get-SmbSession -ErrorAction SilentlyContinue | Where-Object { $_.Dialect -lt 2 }).Count
+            GW      = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4DefaultGateway.NextHop
+            IP      = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.PrefixOrigin -eq 'Manual' } | Select-Object -First 1).IPAddress
+        }
+    }
+    $n = Invoke-On $new {
+        Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } |
+            Select-Object DriveLetter, @{n='FreeGB';e={[math]::Round($_.SizeRemaining/1GB)}}
+    }
+    $script:OldIP = $o.IP; $script:OldGW = $o.GW
+
+    # What to copy: every data drive, plus any shared folder that lives on C:
+    $items = @()
+    foreach ($v in $o.Volumes | Where-Object DriveLetter -ne 'C') {
+        $items += [pscustomobject]@{ Tag = "$($v.DriveLetter)"; What = "$($v.DriveLetter): drive ($($v.FileSystemLabel))"
+                                     Source = "\\$old\$($v.DriveLetter)`$"; Dest = "$($v.DriveLetter):\"; Drive = "$($v.DriveLetter)"; UsedGB = $v.UsedGB }
+    }
+    foreach ($s in $o.Shares | Where-Object { $_.Path -match '^C:\\' -and $_.Path -notmatch '^C:\\DFSRoots' }) {
+        $rel = $s.Path.Substring(3)
+        $items += [pscustomobject]@{ Tag = 'C-' + ($rel -replace '[^A-Za-z0-9]+','_'); What = "Folder $($s.Path)"
+                                     Source = "\\$old\C`$\$rel"; Dest = $s.Path; Drive = 'C'; UsedGB = '' }
+    }
+
+    $rows = foreach ($i in $items) {
+        $nv = $n | Where-Object DriveLetter -eq $i.Drive
+        $status = if (-not $nv) { "No $($i.Drive): drive on $new" }
+                  elseif ($i.UsedGB -and $nv.FreeGB -lt $i.UsedGB) { "Not enough space on $new" }
+                  else { 'OK' }
+        $i | Add-Member -NotePropertyName Status -NotePropertyValue $status -PassThru -Force
+    }
+    $script:CopyList = @($rows | Where-Object Status -eq 'OK')
+    Show-Rows $gridCheck ($rows | Select-Object Status, What, Source, Dest, UsedGB)
+
+    # Save the old share list - handy for rollback
+    $o.Shares | Export-Csv (Join-Path $OutDir "$old-shares.csv") -NoTypeInformation
+
+    Log "$old has $(@($o.Shares).Count) share(s). IP $($o.IP)."
+    if ($o.DFS)  { Log "NOTE: $old has DFS installed ($($o.DFS)). DFS namespaces/replication need extra steps at cutover." }
+    if ($o.SMB1) { Log "NOTE: $($o.SMB1) client(s) connect with SMB1. Enable SMB1 on $new if they must keep working." }
+    Log "Check done: $($script:CopyList.Count) item(s) ready to copy."
+}
+
+# ============================================================ STEP 2: COPY
+function Step-CopyStart {
+    if (-not $script:CopyList.Count) { [void][Windows.Forms.MessageBox]::Show('Run step 1 (Check) first.'); return }
+    if (-not $script:Cred) {
+        $script:Cred = Get-Credential -Message "Account the copy runs as on $(NewServer). Needs admin rights on both servers."
+        if (-not $script:Cred) { return }
+        $lblWho.Text = "Signed in as $($script:Cred.UserName)"
+    }
+    $items = foreach ($i in $script:CopyList) {
+        $robo = "$(Q $i.Source) $(Q $i.Dest) /MIR /COPY:DATSO /DCOPY:DAT /B /MT:32 /R:1 /W:1 /XJ /NP /NFL /NDL " +
+                "/XD `$RECYCLE.BIN `"System Volume Information`" DfsrPrivate /LOG:C:\Migration\$($i.Tag).log"
+        [pscustomobject]@{ Tag = $i.Tag; Args = $robo }
+    }
+    $user = $script:Cred.UserName; $pass = $script:Cred.GetNetworkCredential().Password
+    Invoke-On (NewServer) {
+        param($items, $user, $pass)
+        New-Item C:\Migration -ItemType Directory -Force | Out-Null
+        foreach ($i in $items) {
+            $t = Get-ScheduledTask -TaskName "FSM-Copy-$($i.Tag)" -ErrorAction SilentlyContinue
+            if ($t -and $t.State -eq 'Running') { continue }
+            $action = New-ScheduledTaskAction -Execute 'robocopy.exe' -Argument $i.Args
+            Register-ScheduledTask -TaskName "FSM-Copy-$($i.Tag)" -Action $action -User $user -Password $pass -RunLevel Highest -Force | Out-Null
+            Start-ScheduledTask -TaskName "FSM-Copy-$($i.Tag)"
+        }
+    } @($items, $user, $pass)
+    $pass = $null
+    Log "Copy started on $(NewServer) for: $(($items.Tag) -join ', '). It keeps running if you close this app."
+    Step-CopyRefresh
+}
+
+function Step-CopyRefresh {
+    if (-not $script:CopyList.Count) { return }
+    $tags = @($script:CopyList.Tag); $drives = @($script:CopyList | Where-Object UsedGB | Select-Object -ExpandProperty Drive)
+    $info = Invoke-On (NewServer) {
+        param($tags, $drives)
+        $used = @{}
+        foreach ($d in $drives) { $v = Get-Volume -DriveLetter $d -ErrorAction SilentlyContinue; if ($v) { $used[$d] = [math]::Round(($v.Size-$v.SizeRemaining)/1GB) } }
+        foreach ($t in $tags) {
+            $task = Get-ScheduledTask -TaskName "FSM-Copy-$t" -ErrorAction SilentlyContinue
+            $ti   = if ($task) { $task | Get-ScheduledTaskInfo }
+            $failed = ''
+            $logf = "C:\Migration\$t.log"
+            if (Test-Path $logf) {
+                $line = Get-Content $logf -Tail 15 | Where-Object { $_ -match '^\s+Files\s*:' } | Select-Object -First 1
+                if ($line) { $failed = ($line -split '\s+' | Where-Object { $_ })[6] }
+            }
+            [pscustomobject]@{ Tag = $t; State = [string]$task.State; LastRun = $ti.LastRunTime; Code = $ti.LastTaskResult; Failed = $failed; UsedGB = $used[$t] }
+        }
+    } @($tags, $drives)
+    $rows = foreach ($i in $script:CopyList) {
+        $r = $info | Where-Object Tag -eq $i.Tag
+        $status = if (-not $r.State)            { 'Not started' }
+                  elseif ($r.State -eq 'Running') { 'COPYING' }
+                  elseif ($r.Code -ge 8)          { "DONE WITH ERRORS (code $($r.Code))" }
+                  else                            { 'DONE' }
+        $pct = if ($i.UsedGB -and $r.UsedGB -ne $null) { '{0:P0}' -f ([double]$r.UsedGB / [math]::Max(1,[double]$i.UsedGB)) } else { '' }
+        [pscustomobject]@{ Status = $status; What = $i.What; CopiedGB = $r.UsedGB; TotalGB = $i.UsedGB; Progress = $pct
+                           FailedFiles = $r.Failed; LastStarted = $r.LastRun; Log = "\\$(NewServer)\C`$\Migration\$($i.Tag).log" }
+    }
+    Show-Rows $gridCopy $rows
+    $lblCopy.Text = "Last refreshed $(Get-Date -Format 'h:mm:ss tt')"
+}
+
+function Step-CopyStop {
+    $tags = @($script:CopyList.Tag)
+    Invoke-On (NewServer) { param($tags) foreach ($t in $tags) { Stop-ScheduledTask -TaskName "FSM-Copy-$t" -ErrorAction SilentlyContinue } } @(,$tags)
+    Log 'Copy stopped. Click Start copy to carry on - robocopy skips what is already there.'
+    Step-CopyRefresh
+}
+
+# ============================================================ STEP 3: SHARES
+function Get-OldShares {
+    Invoke-On (OldServer) {
+        Get-SmbShare | Where-Object { -not $_.Special -and $_.ShareType -eq 'FileSystemDirectory' } | ForEach-Object {
+            $acc = Get-SmbShareAccess -Name $_.Name | ForEach-Object { "$($_.AccountName)|$($_.AccessControlType)|$($_.AccessRight)" }
+            [pscustomobject]@{
+                Name = $_.Name; Path = $_.Path; Description = $_.Description
+                ABE = [string]$_.FolderEnumerationMode; Caching = [string]$_.CachingMode
+                Access = @($acc | Sort-Object)
+                RootSddl = $(if ($_.Path -match '^[A-Za-z]:\\$') { (Get-Acl $_.Path).Sddl } else { '' })
+            }
+        }
+    }
+}
+
+function Step-SharesPreview {
+    $old = @(Get-OldShares)
+    $state = Invoke-On (NewServer) {
+        param($names, $paths)
+        foreach ($i in 0..($names.Count - 1)) {
+            [pscustomobject]@{ Name = $names[$i]; Exists = [bool](Get-SmbShare -Name $names[$i] -ErrorAction SilentlyContinue); PathOk = (Test-Path $paths[$i]) }
+        }
+    } @(@($old.Name), @($old.Path))
+    $rows = foreach ($s in $old) {
+        $st = $state | Where-Object Name -eq $s.Name
+        $status = if ($s.Path -match '^C:\\DFSRoots') { 'DFS root - recreate with DFS tools' }
+                  elseif ($st.Exists)                 { 'Already on new server' }
+                  elseif (-not $st.PathOk)            { 'Missing folder on new server - copy first' }
+                  else                                { 'Ready to create' }
+        [pscustomobject]@{ Status = $status; Share = $s.Name; Path = $s.Path; Permissions = ($s.Access -join '; ')
+                           AccessBasedEnum = $s.ABE; OfflineFiles = $s.Caching }
+    }
+    Show-Rows $gridShares $rows
+    Log "Shares preview: $(@($rows | Where-Object Status -eq 'Ready to create').Count) ready to create."
+    $script:OldShares = $old
+}
+
+function Step-SharesCreate {
+    Step-SharesPreview
+    $ready = @($gridShares.DataSource.Rows | Where-Object { $_['Status'] -eq 'Ready to create' } | ForEach-Object { $_['Share'] })
+    if (-not $ready.Count) { [void][Windows.Forms.MessageBox]::Show('Nothing to create.'); return }
+    $ok = [Windows.Forms.MessageBox]::Show("Create these $($ready.Count) share(s) on $(NewServer) with the same permissions?`n`n$($ready -join "`n")", 'Create shares', 'YesNo', 'Question')
+    if ($ok -ne 'Yes') { return }
+    $defs = @($script:OldShares | Where-Object { $_.Name -in $ready })
+    $out = Invoke-On (NewServer) {
+        param($defs)
+        foreach ($d in $defs) {
+            try {
+                $note = ''
+                if ($d.RootSddl) {
+                    try { $acl = Get-Acl $d.Path; $acl.SetSecurityDescriptorSddlForm($d.RootSddl, 'Access'); Set-Acl $d.Path $acl }
+                    catch { $note = " (drive-root folder permissions not copied: $($_.Exception.Message))" }
+                }
+                New-SmbShare -Name $d.Name -Path $d.Path -Description $d.Description -FolderEnumerationMode $d.ABE -CachingMode $d.Caching -FullAccess 'BUILTIN\Administrators' -ErrorAction Stop | Out-Null
+                $keepAdmins = $false
+                foreach ($a in $d.Access) {
+                    $acct, $type, $right = $a.Split('|')
+                    if ($acct -eq 'BUILTIN\Administrators' -and $type -eq 'Allow') { $keepAdmins = $true }
+                    if ($type -eq 'Deny') { Block-SmbShareAccess -Name $d.Name -AccountName $acct -Force | Out-Null }
+                    else { Grant-SmbShareAccess -Name $d.Name -AccountName $acct -AccessRight $right -Force | Out-Null }
+                }
+                if (-not $keepAdmins) { Revoke-SmbShareAccess -Name $d.Name -AccountName 'BUILTIN\Administrators' -Force | Out-Null }
+                "Created $($d.Name)$note"
+            } catch { "FAILED $($d.Name): $($_.Exception.Message)" }
+        }
+    } @(,$defs)
+    $out | ForEach-Object { Log $_ }
+    Step-SharesPreview
+}
+
+# ============================================================ STEP 4: VERIFY
+function Step-Verify {
+    $old = @(Get-OldShares)
+    $oldFacts = Invoke-On (OldServer) {
+        param($paths)
+        foreach ($p in $paths) {
+            $files = @(Get-ChildItem $p -Recurse -File -Depth 2 -ErrorAction SilentlyContinue | Where-Object Length -lt 50MB | Select-Object -First 3)
+            [pscustomobject]@{ Path = $p; Top = @(Get-ChildItem $p -Force -ErrorAction SilentlyContinue).Count
+                               Sddl = (Get-Acl $p -ErrorAction SilentlyContinue).Sddl
+                               Files = @($files | ForEach-Object { [pscustomobject]@{ Rel = $_.FullName.Substring($p.TrimEnd('\').Length); Hash = (Get-FileHash $_.FullName).Hash } }) }
+        }
+    } @(,@($old.Path))
+    $newFacts = Invoke-On (NewServer) {
+        param($old, $oldFacts)
+        foreach ($s in $old) {
+            $f = $oldFacts | Where-Object Path -eq $s.Path
+            $acc = @(Get-SmbShareAccess -Name $s.Name -ErrorAction SilentlyContinue | ForEach-Object { "$($_.AccountName)|$($_.AccessControlType)|$($_.AccessRight)" } | Sort-Object)
+            $match = 0
+            foreach ($x in $f.Files) { $h = (Get-FileHash ($s.Path.TrimEnd('\') + $x.Rel) -ErrorAction SilentlyContinue).Hash; if ($h -eq $x.Hash) { $match++ } }
+            [pscustomobject]@{ Name = $s.Name; Exists = [bool](Get-SmbShare -Name $s.Name -ErrorAction SilentlyContinue)
+                               SamePerms = (($acc -join ';') -eq ($s.Access -join ';'))
+                               Top = @(Get-ChildItem $s.Path -Force -ErrorAction SilentlyContinue).Count
+                               SameNtfs = ((Get-Acl $s.Path -ErrorAction SilentlyContinue).Sddl -eq $f.Sddl)
+                               Hashes = "$match/$(@($f.Files).Count)" }
+        }
+    } @($old, $oldFacts)
+    $rows = foreach ($s in $old) {
+        $n = $newFacts | Where-Object Name -eq $s.Name; $f = $oldFacts | Where-Object Path -eq $s.Path
+        $issues = @()
+        if (-not $n.Exists)        { $issues += 'share missing' }
+        if (-not $n.SamePerms)     { $issues += 'share permissions differ' }
+        if (-not $n.SameNtfs)      { $issues += 'folder permissions differ' }
+        if ($n.Top -ne $f.Top)     { $issues += "top-level items $($f.Top) vs $($n.Top)" }
+        $hm = $n.Hashes.Split('/'); if ($hm[0] -ne $hm[1]) { $issues += 'sample files differ (edited since the copy?)' }
+        [pscustomobject]@{ Status = $(if (-not $issues) { 'PASS' } elseif ($n.Exists -and $n.SamePerms) { 'WARN' } else { 'FAIL' })
+                           Share = $s.Name; Issues = $issues -join '; '; TopLevelOld = $f.Top; TopLevelNew = $n.Top; SampleHashes = $n.Hashes }
+    }
+    Show-Rows $gridVerify $rows
+    $file = Join-Path $OutDir "$(OldServer)-verify-$(Get-Date -Format yyyyMMdd_HHmm).csv"
+    $rows | Export-Csv $file -NoTypeInformation
+    Log "Verify done. Saved $file"
+}
+
+# ============================================================ STEP 5: CUTOVER
+function Get-CutoverText {
+    $o = OldServer; $n = NewServer
+    $ip = if ($script:OldIP) { $script:OldIP } else { '<old IP - run Check>' }
+    $gw = if ($script:OldGW) { $script:OldGW } else { '<gateway - run Check>' }
+@"
+CUTOVER CHECKLIST   $o ($ip)  ->  $n
+
+BEFORE THE NIGHT
+ [ ] Step 2: copy is DONE with 0 (or very few) failed files
+ [ ] Step 3: all shares created
+ [ ] Step 4: Verify is PASS (WARN on sample files is OK - people are still working)
+ [ ] Users told about the maintenance window
+
+ON THE NIGHT
+ 1. Click "Who's connected" until open documents are 0.
+ 2. Stop users writing to $o - remove its shares (the list was saved to $OutDir\$o-shares.csv):
+      Invoke-Command $o { Get-SmbShare | Where-Object { -not `$_.Special } | Remove-SmbShare -Force }
+ 3. Click "Final copy" and wait until every row says DONE (minutes - only changes copy).
+ 4. Rename the old server and shut it down:
+      Rename-Computer -ComputerName $o -NewName $o-OLD -DomainCredential (Get-Credential) -Restart
+    When it is back, shut it down in Prism. Keep it - it is your rollback.
+ 5. On $n (Prism console), give it the old IP and the old name:
+      Remove-NetIPAddress -InterfaceAlias 'Ethernet Instance 0' -Confirm:`$false
+      New-NetIPAddress -InterfaceAlias 'Ethernet Instance 0' -IPAddress $ip -PrefixLength 24 -DefaultGateway $gw
+      Rename-Computer -NewName $o -DomainCredential (Get-Credential) -Restart
+ 6. Test from a PC: open a share, open and save a file, check scanners and anything that maps drives.
+ 7. Click "Remove copy tasks".
+
+ROLLBACK (if something is wrong)
+    Shut down the new server, power on $o-OLD, rename it back to $o, recreate shares from the saved CSV.
+"@
+}
+
+function Step-WhoIsConnected {
+    $r = Invoke-On (OldServer) {
+        [pscustomobject]@{
+            Users = @(Get-SmbSession | Where-Object { $_.ClientUserName -notlike '*$' }).Count
+            Docs  = @(Get-SmbOpenFile | Where-Object { $_.ClientUserName -notlike '*$' -and $_.Path -match '\.\w{2,5}$' }).Count
+        }
+    }
+    Log "$(OldServer): $($r.Users) user session(s), $($r.Docs) open document(s)."
+    [void][Windows.Forms.MessageBox]::Show("$($r.Users) user session(s)`n$($r.Docs) open document(s)", "Who's connected to $(OldServer)")
+}
+
+function Step-RemoveTasks {
+    $tags = @($script:CopyList.Tag)
+    Invoke-On (NewServer) { param($tags) foreach ($t in $tags) { Unregister-ScheduledTask -TaskName "FSM-Copy-$t" -Confirm:$false -ErrorAction SilentlyContinue } } @(,$tags)
+    Log 'Copy tasks removed. Logs stay in C:\Migration on the new server.'
+}
+
+# ============================================================ WINDOW
+$form = New-Object Windows.Forms.Form
+$form.Text = 'File Server Migration Assistant'
+$form.Size = New-Object Drawing.Size(1150, 760)
+$form.StartPosition = 'CenterScreen'
+$form.Font = New-Object Drawing.Font('Segoe UI', 9)
+
+# --- top: server names
+$top = New-Object Windows.Forms.Panel
+$top.Dock = 'Top'; $top.Height = 50; $top.BackColor = [Drawing.Color]::FromArgb(31,56,100)
+function Add-Label($text, $x) { $l = New-Object Windows.Forms.Label; $l.Text = $text; $l.ForeColor = 'White'; $l.AutoSize = $true; $l.Location = New-Object Drawing.Point($x, 16); $top.Controls.Add($l) }
+function Add-Box($x) { $t = New-Object Windows.Forms.TextBox; $t.Width = 170; $t.Location = New-Object Drawing.Point($x, 13); $top.Controls.Add($t); $t }
+Add-Label 'Old server:' 12;  $txtOld = Add-Box 85
+Add-Label 'New server:' 270; $txtNew = Add-Box 345
+$btnSign = New-Object Windows.Forms.Button; $btnSign.Text = 'Sign in...'; $btnSign.Location = New-Object Drawing.Point(535, 11); $btnSign.Width = 90
+$btnSign.FlatStyle = 'Flat'; $btnSign.ForeColor = 'White'; $top.Controls.Add($btnSign)
+$lblWho = New-Object Windows.Forms.Label; $lblWho.ForeColor = 'White'; $lblWho.AutoSize = $true; $lblWho.Location = New-Object Drawing.Point(635, 16)
+$lblWho.Text = "Using your Windows login ($env:USERNAME)"; $top.Controls.Add($lblWho)
+
+# --- tabs
+$tabs = New-Object Windows.Forms.TabControl; $tabs.Dock = 'Fill'
+function New-Step($title, $help, $buttons) {
+    $page = New-Object Windows.Forms.TabPage; $page.Text = $title; $page.Padding = New-Object Windows.Forms.Padding(8)
+    $grid = New-Object Windows.Forms.DataGridView
+    $grid.Dock = 'Fill'; $grid.ReadOnly = $true; $grid.AllowUserToAddRows = $false; $grid.RowHeadersVisible = $false
+    $grid.BackgroundColor = 'White'; $grid.Add_DataBindingComplete({ Paint-Status $this })
+    $bar = New-Object Windows.Forms.FlowLayoutPanel; $bar.Dock = 'Top'; $bar.Height = 40
+    foreach ($b in $buttons) {
+        $btn = New-Object Windows.Forms.Button; $btn.Text = $b[0]; $btn.Height = 30; $btn.Width = [Math]::Max(110, $b[0].Length * 8)
+        $btn.Add_Click($b[1]); $bar.Controls.Add($btn)
+    }
+    $lbl = New-Object Windows.Forms.Label; $lbl.Dock = 'Top'; $lbl.Height = 40; $lbl.Text = $help
+    $page.Controls.Add($grid); $page.Controls.Add($bar); $page.Controls.Add($lbl)
+    $tabs.TabPages.Add($page)
+    @{ Grid = $grid; Bar = $bar }
+}
+
+$s1 = New-Step '1  Check' 'Compares the two servers: which drives and folders to copy, and whether the new server has room. Nothing is changed.' @(
+    ,@('Run check', { Busy { Step-Check } }))
+$s2 = New-Step '2  Copy' 'Copies each drive with robocopy (permissions included). It runs on the new server, so it keeps going if you close this app. Run it again any time to copy only what changed.' @(
+    @('Start copy', { Busy { Step-CopyStart } }), @('Refresh', { Busy { Step-CopyRefresh } }), @('Stop', { Busy { Step-CopyStop } }))
+$s3 = New-Step '3  Shares' 'Recreates the old shares on the new server with the same permissions, access-based enumeration and offline-files settings.' @(
+    @('Preview', { Busy { Step-SharesPreview } }), @('Create shares', { Busy { Step-SharesCreate } }))
+$s4 = New-Step '4  Verify' 'Checks every share: exists, same share and folder permissions, same number of top-level items, and sample files are identical.' @(
+    ,@('Run verify', { Busy { Step-Verify } }))
+
+$gridCheck = $s1.Grid; $gridCopy = $s2.Grid; $gridShares = $s3.Grid; $gridVerify = $s4.Grid
+$lblCopy = New-Object Windows.Forms.Label; $lblCopy.AutoSize = $true; $lblCopy.Margin = New-Object Windows.Forms.Padding(12,8,0,0)
+$chkAuto = New-Object Windows.Forms.CheckBox; $chkAuto.Text = 'Auto-refresh every minute'; $chkAuto.AutoSize = $true; $chkAuto.Checked = $true; $chkAuto.Margin = New-Object Windows.Forms.Padding(12,7,0,0)
+$s2.Bar.Controls.Add($chkAuto); $s2.Bar.Controls.Add($lblCopy)
+
+# Cutover tab: checklist + three buttons
+$p5 = New-Object Windows.Forms.TabPage; $p5.Text = '5  Cutover'; $p5.Padding = New-Object Windows.Forms.Padding(8)
+$txtCut = New-Object Windows.Forms.TextBox; $txtCut.Multiline = $true; $txtCut.ReadOnly = $true; $txtCut.ScrollBars = 'Vertical'
+$txtCut.Dock = 'Fill'; $txtCut.Font = New-Object Drawing.Font('Consolas', 10); $txtCut.BackColor = 'White'
+$bar5 = New-Object Windows.Forms.FlowLayoutPanel; $bar5.Dock = 'Top'; $bar5.Height = 40
+foreach ($b in @(@("Who's connected", { Busy { Step-WhoIsConnected } }), @('Final copy', { Busy { Step-CopyStart; $tabs.SelectedIndex = 1 } }), @('Remove copy tasks', { Busy { Step-RemoveTasks } }))) {
+    $btn = New-Object Windows.Forms.Button; $btn.Text = $b[0]; $btn.Height = 30; $btn.Width = 140; $btn.Add_Click($b[1]); $bar5.Controls.Add($btn)
+}
+$p5.Controls.Add($txtCut); $p5.Controls.Add($bar5); $tabs.TabPages.Add($p5)
+$tabs.Add_SelectedIndexChanged({ if ($tabs.SelectedIndex -eq 4) { $txtCut.Text = Get-CutoverText } })
+
+# --- log at the bottom
+$logBox = New-Object Windows.Forms.TextBox; $logBox.Multiline = $true; $logBox.ReadOnly = $true; $logBox.ScrollBars = 'Vertical'
+$logBox.Dock = 'Bottom'; $logBox.Height = 150; $logBox.Font = New-Object Drawing.Font('Consolas', 9)
+
+$form.Controls.Add($tabs); $form.Controls.Add($logBox); $form.Controls.Add($top)
+
+# --- events
+$btnSign.Add_Click({
+    $c = Get-Credential -Message 'Admin account for both servers (DOMAIN\user)'
+    if ($c) { $script:Cred = $c; $lblWho.Text = "Signed in as $($c.UserName)"; Log "Signed in as $($c.UserName)" }
+})
+$timer = New-Object Windows.Forms.Timer; $timer.Interval = 60000
+$timer.Add_Tick({ if ($chkAuto.Checked -and $tabs.SelectedIndex -eq 1 -and $script:CopyList.Count) { try { Step-CopyRefresh } catch { Log "Refresh failed: $($_.Exception.Message)" } } })
+$form.Add_Shown({ $timer.Start(); Log 'Enter the old and new server names, then start with 1 Check.'; Log "Reports are saved to $OutDir" })
+
+[void]$form.ShowDialog()
