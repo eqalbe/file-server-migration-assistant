@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.1
+- **Add folder...** on the Check tab: copy any extra folder (for example C:\MIS) as well as data drives and shared folders. A folder replaces smaller items inside it; system folders are refused
+
 ## 1.0.2
 - Plain-English hints for the two most common errors: access denied (use Sign in with an admin account) and server not reachable
 

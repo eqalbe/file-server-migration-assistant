@@ -13,12 +13,13 @@
     Run it on an admin PC with WinRM access to both servers.
 #>
 
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
 [Windows.Forms.Application]::EnableVisualStyles()
 
 # ============================================================ STATE
 $script:Cred     = $null    # account used for remoting and for the copy task
 $script:CopyList = @()      # filled by Check: what to copy
+$script:Extra    = @()      # extra folders added with 'Add folder...'
 $script:OldIP    = ''
 $script:OldGW    = ''
 $OutDir = Join-Path $env:USERPROFILE 'Documents\FileServerMigration'
@@ -117,6 +118,16 @@ function Step-Check {
                                      Source = "\\$old\C`$\$rel"; Dest = $s.Path; Drive = 'C'; UsedGB = '' }
     }
 
+    # Extra folders the user added (a folder replaces any smaller items inside it)
+    foreach ($x in $script:Extra) {
+        $drv = $x.Substring(0,1).ToUpper()
+        if ($items | Where-Object { $_.Drive -eq $drv -and $_.UsedGB }) { continue }   # whole drive already copied
+        $items = @($items | Where-Object { -not ($_.Dest.TrimEnd('\') + '\').StartsWith($x + '\', 'OrdinalIgnoreCase') })
+        $rel = $x.Substring(3)
+        $items += [pscustomobject]@{ Tag = "$drv-" + ($rel -replace '[^A-Za-z0-9]+','_'); What = "Folder $x (added)"
+                                     Source = "\\$old\$drv`$\$rel"; Dest = $x; Drive = $drv; UsedGB = '' }
+    }
+
     $rows = foreach ($i in $items) {
         $nv = $n | Where-Object DriveLetter -eq $i.Drive
         $status = if (-not $nv) { "No $($i.Drive): drive on $new" }
@@ -137,6 +148,20 @@ function Step-Check {
 }
 
 # ============================================================ STEP 2: COPY
+function Step-AddFolder {
+    $in = [Microsoft.VisualBasic.Interaction]::InputBox("Extra folder(s) on $(OldServer) to copy, full paths.`nSeparate several with commas, for example:`n`n   C:\MIS, C:\Scripts", 'Add folder', 'C:\')
+    $paths = @($in -split ',' | ForEach-Object { $_.Trim().TrimEnd('\') } | Where-Object { $_ -match '^[A-Za-z]:\\.+' })
+    if (-not $paths.Count) { return }
+    $bad = @($paths | Where-Object { $_ -match '^[A-Za-z]:\\(Windows|Program Files|Program Files \(x86\)|ProgramData|Users)$' })
+    if ($bad.Count) { [void][Windows.Forms.MessageBox]::Show("Not copying system folders: $($bad -join ', ')`nInstall programs on the new server instead."); $paths = @($paths | Where-Object { $_ -notin $bad }) }
+    $exists = Invoke-On (OldServer) { param($p) foreach ($x in $p) { [pscustomobject]@{ Path = $x; Ok = (Test-Path $x -PathType Container) } } } @(,$paths)
+    foreach ($e in $exists) {
+        if ($e.Ok) { if ($e.Path -notin $script:Extra) { $script:Extra += $e.Path }; Log "Added folder $($e.Path)" }
+        else { Log "Not found on $(OldServer): $($e.Path)" }
+    }
+    Step-Check
+}
+
 function Step-CopyStart {
     if (-not $script:CopyList.Count) { [void][Windows.Forms.MessageBox]::Show('Run step 1 (Check) first.'); return }
     if (-not $script:Cred) {
@@ -383,6 +408,7 @@ $top.Dock = 'Top'; $top.Height = 50; $top.BackColor = [Drawing.Color]::FromArgb(
 function Add-Label($text, $x) { $l = New-Object Windows.Forms.Label; $l.Text = $text; $l.ForeColor = 'White'; $l.AutoSize = $true; $l.Location = New-Object Drawing.Point($x, 16); $top.Controls.Add($l) }
 function Add-Box($x) { $t = New-Object Windows.Forms.TextBox; $t.Width = 170; $t.Location = New-Object Drawing.Point($x, 13); $top.Controls.Add($t); $t }
 Add-Label 'Old server:' 12;  $txtOld = Add-Box 85
+$txtOld.Add_TextChanged({ $script:Extra = @(); $script:CopyList = @() })
 Add-Label 'New server:' 270; $txtNew = Add-Box 345
 $btnSign = New-Object Windows.Forms.Button; $btnSign.Text = 'Sign in...'; $btnSign.Location = New-Object Drawing.Point(535, 11); $btnSign.Width = 90
 $btnSign.FlatStyle = 'Flat'; $btnSign.ForeColor = 'White'; $top.Controls.Add($btnSign)
@@ -407,8 +433,8 @@ function New-Step($title, $help, $buttons) {
     @{ Grid = $grid; Bar = $bar }
 }
 
-$s1 = New-Step '1  Check' 'Compares the two servers: which drives and folders to copy, and whether the new server has room. Nothing is changed.' @(
-    ,@('Run check', { Busy { Step-Check } }))
+$s1 = New-Step '1  Check' 'Compares the two servers: which drives and folders to copy, and whether the new server has room. Nothing is changed. Use Add folder for anything on C: that is not shared.' @(
+    @('Run check', { Busy { Step-Check } }), @('Add folder...', { Busy { Step-AddFolder } }))
 $s2 = New-Step '2  Copy' 'Copies each drive with robocopy (permissions included). It runs on the new server, so it keeps going if you close this app. Run it again any time to copy only what changed.' @(
     @('Start copy', { Busy { Step-CopyStart } }), @('Refresh', { Busy { Step-CopyRefresh } }), @('Stop', { Busy { Step-CopyStop } }))
 $s3 = New-Step '3  Shares' 'Recreates the old shares on the new server with the same permissions, access-based enumeration and offline-files settings.' @(

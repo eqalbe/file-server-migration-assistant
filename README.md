@@ -8,7 +8,7 @@ Built while replacing Windows Server 2016 file servers with fresh Server 2022 VM
 
 | Tab | What it does | Changes anything? |
 |---|---|---|
-| **1 Check** | Lists the old server's data drives and any shared folders on C:, checks the new server has the same drive letters and enough space, and flags DFS and SMB1 | No |
+| **1 Check** | Lists the old server's data drives and any shared folders on C: (use **Add folder...** for anything else, such as unshared folders on C:), checks the new server has the same drive letters and enough space, and flags DFS and SMB1 | No |
 | **2 Copy** | Starts **robocopy** for each drive (permissions and owners included) as a **scheduled task on the new server**, so it keeps running if you close the app. Shows progress and failed-file counts. Click again later to copy only what changed | Copies to the new server |
 | **3 Shares** | Recreates every share on the new server with the same share permissions, access-based enumeration and offline-files setting | Creates shares on the new server |
 | **4 Verify** | For every share: exists, same share permissions, same folder permissions, same number of top-level items, and sample files hash-identical | No |
