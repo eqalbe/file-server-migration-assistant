@@ -18,7 +18,8 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBas
 
 # ============================================================ STATE
 $script:Cred     = $null    # account used for remoting and for the copy task
-$script:CopyList = @()      # filled by Check: what to copy
+$script:CopyList = @()      # what Start copy works on (ticked rows)
+$script:AllItems = @()      # everything Check found
 $script:Extra    = @()      # extra folders added with 'Add folder...'
 $script:OldIP    = ''
 $script:OldGW    = ''
@@ -81,6 +82,26 @@ function Paint-Status($grid) {
     }
 }
 
+# Check tab: same grid, but with a tickable Copy column
+function Show-CheckRows($rows) {
+    $cols = 'Status','What','Shared','Source','Dest','UsedGB'
+    $dt = New-Object System.Data.DataTable
+    [void]$dt.Columns.Add('Copy', [bool])
+    foreach ($c in $cols) { [void]$dt.Columns.Add($c) }
+    foreach ($r in $rows) { $dr = $dt.NewRow(); $dr['Copy'] = [bool]$r.Copy; foreach ($c in $cols) { $dr[$c] = [string]$r.$c }; $dt.Rows.Add($dr) }
+    $gridCheck.DataSource = $dt
+    $gridCheck.ReadOnly = $false
+    foreach ($col in $gridCheck.Columns) { $col.ReadOnly = ($col.Name -ne 'Copy') }
+    $gridCheck.AutoResizeColumns()
+}
+function Get-TickedItems {
+    $gridCheck.EndEdit() | Out-Null
+    $dt = $gridCheck.DataSource
+    if (-not $dt) { return @() }
+    $dests = @($dt.Rows | Where-Object { $_['Copy'] -eq $true -and $_['Status'] -eq 'OK' } | ForEach-Object { [string]$_['Dest'] })
+    @($script:AllItems | Where-Object { $_.Dest -in $dests })
+}
+
 # Quote a path for robocopy only if it has spaces (and never end a quoted path with \)
 function Q([string]$p) { if ($p -match ' ') { '"' + $p.TrimEnd('\') + '"' } else { $p } }
 
@@ -93,6 +114,12 @@ function Step-Check {
         [pscustomobject]@{
             Volumes = Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } |
                       Select-Object DriveLetter, FileSystemLabel, @{n='UsedGB';e={[math]::Round(($_.Size-$_.SizeRemaining)/1GB)}}
+            Folders = Get-ChildItem C:\ -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+                          -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                          -not (($_.Attributes -band [IO.FileAttributes]::Hidden) -and ($_.Attributes -band [IO.FileAttributes]::System)) -and
+                          $_.Name -notin 'Windows','Windows.old','Program Files','Program Files (x86)','ProgramData','Users','PerfLogs',
+                                         'Recovery','Boot','Config.Msi','MSOCache','DFSRoots','$WINDOWS.~BT','$Windows.~WS','$WinREAgent','$SysReset' } |
+                      Select-Object -ExpandProperty FullName
             Shares  = Get-SmbShare | Where-Object { -not $_.Special -and $_.ShareType -eq 'FileSystemDirectory' -and $_.Name -ne 'print$' -and $_.Path -notmatch '^C:\\Windows' } | Select-Object Name, Path
             DFS     = (Get-WindowsFeature FS-DFS-Namespace, FS-DFS-Replication -ErrorAction SilentlyContinue | Where-Object Installed).Name -join ', '
             SMB1    = @(Get-SmbSession -ErrorAction SilentlyContinue | Where-Object { $_.Dialect -lt 2 }).Count
@@ -112,10 +139,17 @@ function Step-Check {
         $items += [pscustomobject]@{ Tag = "$($v.DriveLetter)"; What = "$($v.DriveLetter): drive ($($v.FileSystemLabel))"
                                      Source = "\\$old\$($v.DriveLetter)`$"; Dest = "$($v.DriveLetter):\"; Drive = "$($v.DriveLetter)"; UsedGB = $v.UsedGB }
     }
-    foreach ($s in $o.Shares | Where-Object { $_.Path -match '^C:\\' -and $_.Path -notmatch '^C:\\DFSRoots' }) {
-        $rel = $s.Path.Substring(3)
-        $items += [pscustomobject]@{ Tag = 'C-' + ($rel -replace '[^A-Za-z0-9]+','_'); What = "Folder $($s.Path)"
-                                     Source = "\\$old\C`$\$rel"; Dest = $s.Path; Drive = 'C'; UsedGB = '' }
+    $sharePaths = @($o.Shares | ForEach-Object { $_.Path.TrimEnd('\') })
+    $isShared = { param($f) [bool]($sharePaths | Where-Object { ($_ + '\').StartsWith($f + '\', 'OrdinalIgnoreCase') }) }
+    $cItems = @($o.Folders)
+    # shares on C: that sit inside a hidden system folder still get their own row
+    foreach ($sp in $sharePaths | Where-Object { $_ -match '^C:\\' -and $_ -notmatch '^C:\\DFSRoots' }) {
+        if (-not ($cItems | Where-Object { ($sp + '\').StartsWith($_ + '\', 'OrdinalIgnoreCase') })) { $cItems += $sp }
+    }
+    foreach ($f in $cItems) {
+        $rel = $f.Substring(3)
+        $items += [pscustomobject]@{ Tag = 'C-' + ($rel -replace '[^A-Za-z0-9]+','_'); What = "Folder $f"
+                                     Source = "\\$old\C`$\$rel"; Dest = $f; Drive = 'C'; UsedGB = ''; Shared = $(if (& $isShared $f) { 'Yes' } else { '' }) }
     }
 
     # Extra folders the user added (a folder replaces any smaller items inside it)
@@ -133,10 +167,13 @@ function Step-Check {
         $status = if (-not $nv) { "No $($i.Drive): drive on $new" }
                   elseif ($i.UsedGB -and $nv.FreeGB -lt $i.UsedGB) { "Not enough space on $new" }
                   else { 'OK' }
-        $i | Add-Member -NotePropertyName Status -NotePropertyValue $status -PassThru -Force
+        $i | Add-Member -NotePropertyName Status -NotePropertyValue $status -Force
+        if (-not $i.PSObject.Properties['Shared']) { $i | Add-Member -NotePropertyName Shared -NotePropertyValue $(if ($i.UsedGB) { 'Drive' } else { '' }) -Force }
+        $i | Add-Member -NotePropertyName Copy -NotePropertyValue ($status -eq 'OK') -PassThru -Force
     }
-    $script:CopyList = @($rows | Where-Object Status -eq 'OK')
-    Show-Rows $gridCheck ($rows | Select-Object Status, What, Source, Dest, UsedGB)
+    $script:AllItems = @($rows)
+    $script:CopyList = @($rows | Where-Object Copy)
+    Show-CheckRows $rows
 
     # Save the old share list - handy for rollback
     $o.Shares | Export-Csv (Join-Path $OutDir "$old-shares.csv") -NoTypeInformation
@@ -144,7 +181,7 @@ function Step-Check {
     Log "$old has $(@($o.Shares).Count) share(s). IP $($o.IP)."
     if ($o.DFS)  { Log "NOTE: $old has DFS installed ($($o.DFS)). DFS namespaces/replication need extra steps at cutover." }
     if ($o.SMB1) { Log "NOTE: $($o.SMB1) client(s) connect with SMB1. Enable SMB1 on $new if they must keep working." }
-    Log "Check done: $($script:CopyList.Count) item(s) ready to copy."
+    Log "Check done: $(@($rows).Count) item(s) found. Untick anything you don't want copied, then go to 2 Copy."
 }
 
 # ============================================================ STEP 2: COPY
@@ -163,7 +200,9 @@ function Step-AddFolder {
 }
 
 function Step-CopyStart {
-    if (-not $script:CopyList.Count) { [void][Windows.Forms.MessageBox]::Show('Run step 1 (Check) first.'); return }
+    $ticked = @(Get-TickedItems)
+    if ($ticked.Count) { $script:CopyList = $ticked }
+    if (-not $script:CopyList.Count) { [void][Windows.Forms.MessageBox]::Show('Run step 1 (Check) first, and tick at least one row.'); return }
     if (-not $script:Cred) {
         $script:Cred = Get-Credential -Message "Account the copy runs as on $(NewServer). Needs admin rights on both servers."
         if (-not $script:Cred) { return }

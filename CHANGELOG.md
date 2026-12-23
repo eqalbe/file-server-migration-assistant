@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2
+- Check lists **every top-level folder on C:** (except Windows and system folders) plus every data drive, each with a **Copy** checkbox. Untick what you don't need; Start copy copies only ticked rows
+- New **Shared** column shows which folders hold shares
+
 ## 1.1
 - **Add folder...** on the Check tab: copy any extra folder (for example C:\MIS) as well as data drives and shared folders. A folder replaces smaller items inside it; system folders are refused
 
