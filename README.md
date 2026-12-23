@@ -48,6 +48,10 @@ robocopy \\OLD\H$ H:\ /MIR /COPY:DATSO /DCOPY:DAT /B /MT:32 /R:1 /W:1 /XJ /NP /N
 - Running on the new server avoids the PowerShell double-hop problem and keeps data off your PC's network link
 - Antivirus blocking a file shows as `ERROR 225`, and that file is skipped (that's usually malware in a Downloads folder)
 
+## Extra tools
+
+- **`tools/Find-FreeIP.ps1`**: finds free IP addresses on a subnet (no ping reply, no DNS name), and with `-Like <server>` prints ready-to-type IP and DNS commands for a new server's console, copied from an existing server.
+
 ## Not covered
 
 - **DFS namespaces and DFS Replication:** the app flags them, but moving namespace roots or replication members needs DFS tools
