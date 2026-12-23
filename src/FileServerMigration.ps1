@@ -47,7 +47,7 @@ function Busy([scriptblock]$Work) {
         Log "ERROR: $m"
         $hint = if ($m -match 'access.?denied|Access is denied') {
                     "Your account isn't an administrator on that server.`n`nClick 'Sign in...' (top of the window) and use an account that is a local admin on BOTH servers, for example your DOMAIN\admin account."
-                } elseif ($m -match 'cannot find the computer|WinRM cannot complete|could not resolve|network path') {
+                } elseif ($m -match 'cannot find the computer|cannot be resolved|could not resolve|WinRM cannot complete|network path') {
                     "Can't reach that server. Check the name is spelled right and that WinRM is enabled on it (Enable-PSRemoting -Force)."
                 } else { $m }
         [void][Windows.Forms.MessageBox]::Show($hint, 'Something went wrong')
