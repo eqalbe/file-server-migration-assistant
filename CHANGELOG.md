@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.0.2
+- Plain-English hints for the two most common errors: access denied (use Sign in with an admin account) and server not reachable
+
 ## 1.0.1
 - Ignore the built-in print$ share and anything under C:\Windows (it was listed as a folder to copy)
 

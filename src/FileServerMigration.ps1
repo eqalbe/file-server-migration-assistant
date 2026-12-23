@@ -42,7 +42,16 @@ function Busy([scriptblock]$Work) {
     if (-not (OldServer) -or -not (NewServer)) { [void][Windows.Forms.MessageBox]::Show('Enter the old and new server names first.'); return }
     $form.Cursor = 'WaitCursor'; [Windows.Forms.Application]::DoEvents()
     try   { & $Work }
-    catch { Log "ERROR: $($_.Exception.Message)"; [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Something went wrong') }
+    catch {
+        $m = $_.Exception.Message
+        Log "ERROR: $m"
+        $hint = if ($m -match 'access.?denied|Access is denied') {
+                    "Your account isn't an administrator on that server.`n`nClick 'Sign in...' (top of the window) and use an account that is a local admin on BOTH servers, for example your DOMAIN\admin account."
+                } elseif ($m -match 'cannot find the computer|WinRM cannot complete|could not resolve|network path') {
+                    "Can't reach that server. Check the name is spelled right and that WinRM is enabled on it (Enable-PSRemoting -Force)."
+                } else { $m }
+        [void][Windows.Forms.MessageBox]::Show($hint, 'Something went wrong')
+    }
     finally { $form.Cursor = 'Default' }
 }
 
