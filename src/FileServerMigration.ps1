@@ -40,8 +40,9 @@ function Invoke-On([string]$Computer, [scriptblock]$Script, [object[]]$Arguments
 }
 
 # Run some work with a wait cursor and a friendly error message
-function Busy([scriptblock]$Work) {
-    if (-not (OldServer) -or -not (NewServer)) { [void][Windows.Forms.MessageBox]::Show('Enter the old and new server names first.'); return }
+function Busy([scriptblock]$Work, [switch]$OldOnly) {
+    if (-not (OldServer)) { [void][Windows.Forms.MessageBox]::Show('Enter the old server name first.'); return }
+    if (-not $OldOnly -and -not (NewServer)) { [void][Windows.Forms.MessageBox]::Show('Enter the new server name first.'); return }
     $form.Cursor = 'WaitCursor'; [Windows.Forms.Application]::DoEvents()
     try   { & $Work }
     catch {
@@ -84,7 +85,7 @@ function Paint-Status($grid) {
 
 # Check tab: same grid, but with a tickable Copy column
 function Show-CheckRows($rows) {
-    $cols = 'Status','What','Shared','Source','Dest','UsedGB'
+    $cols = 'Status','What','Shared','Source','Dest','SizeGB','UsedGB'
     $dt = New-Object System.Data.DataTable
     [void]$dt.Columns.Add('Copy', [bool])
     foreach ($c in $cols) { [void]$dt.Columns.Add($c) }
@@ -108,12 +109,12 @@ function Q([string]$p) { if ($p -match ' ') { '"' + $p.TrimEnd('\') + '"' } else
 # ============================================================ STEP 1: CHECK
 function Step-Check {
     $old = OldServer; $new = NewServer
-    Log "Checking $old and $new ..."
+    Log $(if ($new) { "Checking $old and $new ..." } else { "Planning: checking $old only (no new server yet) ..." })
 
     $o = Invoke-On $old {
         [pscustomobject]@{
             Volumes = Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } |
-                      Select-Object DriveLetter, FileSystemLabel, @{n='UsedGB';e={[math]::Round(($_.Size-$_.SizeRemaining)/1GB)}}
+                      Select-Object DriveLetter, FileSystemLabel, @{n='SizeGB';e={[math]::Round($_.Size/1GB)}}, @{n='UsedGB';e={[math]::Round(($_.Size-$_.SizeRemaining)/1GB)}}
             Folders = Get-ChildItem C:\ -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
                           -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
                           -not (($_.Attributes -band [IO.FileAttributes]::Hidden) -and ($_.Attributes -band [IO.FileAttributes]::System)) -and
@@ -127,17 +128,17 @@ function Step-Check {
             IP      = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.PrefixOrigin -eq 'Manual' } | Select-Object -First 1).IPAddress
         }
     }
-    $n = Invoke-On $new {
+    $n = if (-not $new) { @() } else { Invoke-On $new {
         Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } |
             Select-Object DriveLetter, @{n='FreeGB';e={[math]::Round($_.SizeRemaining/1GB)}}
-    }
+    } }
     $script:OldIP = $o.IP; $script:OldGW = $o.GW
 
     # What to copy: every data drive, plus any shared folder that lives on C:
     $items = @()
     foreach ($v in $o.Volumes | Where-Object DriveLetter -ne 'C') {
         $items += [pscustomobject]@{ Tag = "$($v.DriveLetter)"; What = "$($v.DriveLetter): drive ($($v.FileSystemLabel))"
-                                     Source = "\\$old\$($v.DriveLetter)`$"; Dest = "$($v.DriveLetter):\"; Drive = "$($v.DriveLetter)"; UsedGB = $v.UsedGB }
+                                     Source = "\\$old\$($v.DriveLetter)`$"; Dest = "$($v.DriveLetter):\"; Drive = "$($v.DriveLetter)"; UsedGB = $v.UsedGB; SizeGB = $v.SizeGB }
     }
     $sharePaths = @($o.Shares | ForEach-Object { $_.Path.TrimEnd('\') })
     $isShared = { param($f) [bool]($sharePaths | Where-Object { ($_ + '\').StartsWith($f + '\', 'OrdinalIgnoreCase') }) }
@@ -164,7 +165,8 @@ function Step-Check {
 
     $rows = foreach ($i in $items) {
         $nv = $n | Where-Object DriveLetter -eq $i.Drive
-        $status = if (-not $nv) { "No $($i.Drive): drive on $new" }
+        $status = if (-not $new) { 'Plan' }
+                  elseif (-not $nv) { "No $($i.Drive): drive on $new" }
                   elseif ($i.UsedGB -and $nv.FreeGB -lt $i.UsedGB) { "Not enough space on $new" }
                   else { 'OK' }
         $i | Add-Member -NotePropertyName Status -NotePropertyValue $status -Force
@@ -181,7 +183,11 @@ function Step-Check {
     Log "$old has $(@($o.Shares).Count) share(s). IP $($o.IP)."
     if ($o.DFS)  { Log "NOTE: $old has DFS installed ($($o.DFS)). DFS namespaces/replication need extra steps at cutover." }
     if ($o.SMB1) { Log "NOTE: $($o.SMB1) client(s) connect with SMB1. Enable SMB1 on $new if they must keep working." }
-    Log "Check done: $(@($rows).Count) item(s) found. Untick anything you don't want copied, then go to 2 Copy."
+    if ($new) { Log "Check done: $(@($rows).Count) item(s) found. Untick anything you don't want copied, then go to 2 Copy." }
+    else {
+        Log "Planning done. Build the new server with these data drives (same letters):"
+        foreach ($v in $o.Volumes | Where-Object DriveLetter -ne 'C') { Log ("   {0}:  {1,-22} size {2} GB, used {3} GB" -f $v.DriveLetter, $v.FileSystemLabel, $v.SizeGB, $v.UsedGB) }
+    }
 }
 
 # ============================================================ STEP 2: COPY
@@ -472,8 +478,8 @@ function New-Step($title, $help, $buttons) {
     @{ Grid = $grid; Bar = $bar }
 }
 
-$s1 = New-Step '1  Check' 'Compares the two servers: which drives and folders to copy, and whether the new server has room. Nothing is changed. Use Add folder for anything on C: that is not shared.' @(
-    @('Run check', { Busy { Step-Check } }), @('Add folder...', { Busy { Step-AddFolder } }))
+$s1 = New-Step '1  Check' 'Compares the two servers: which drives and folders to copy, and whether the new server has room. Leave New server empty to just plan a new build. Nothing is changed. Use Add folder for anything on C: that is not shared.' @(
+    @('Run check', { Busy -OldOnly { Step-Check } }), @('Add folder...', { Busy -OldOnly { Step-AddFolder } }))
 $s2 = New-Step '2  Copy' 'Copies each drive with robocopy (permissions included). It runs on the new server, so it keeps going if you close this app. Run it again any time to copy only what changed.' @(
     @('Start copy', { Busy { Step-CopyStart } }), @('Refresh', { Busy { Step-CopyRefresh } }), @('Stop', { Busy { Step-CopyStop } }))
 $s3 = New-Step '3  Shares' 'Recreates the old shares on the new server with the same permissions, access-based enumeration and offline-files settings.' @(

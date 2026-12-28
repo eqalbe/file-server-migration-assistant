@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3
+- **Planning mode:** run Check with only the old server filled in to see every drive with its size and used space, before the new server exists
+- New **SizeGB** column on the Check tab
+
 ## 1.2
 - Check lists **every top-level folder on C:** (except Windows and system folders) plus every data drive, each with a **Copy** checkbox. Untick what you don't need; Start copy copies only ticked rows
 - New **Shared** column shows which folders hold shares
