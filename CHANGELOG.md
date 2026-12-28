@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.4.1
+- Fixed: Find free IP froze the window (async ping deadlock). Scan now finishes in about 10 seconds and can never hang
+
 ## 1.4
 - **Find free IP** button (top bar): scans a range for addresses with no ping reply and no DNS name, using .NET only so it works even when PowerShell modules fail to load. Taken addresses are listed in the log with their names
 

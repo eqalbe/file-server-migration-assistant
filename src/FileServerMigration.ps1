@@ -457,12 +457,16 @@ function Find-FreeIP {
     $form.Cursor = 'WaitCursor'; [Windows.Forms.Application]::DoEvents()
     try {
         Log "Find free IP: scanning $net.$a - $net.$b (ping + DNS) ..."
+        # Async pings inside a window deadlock unless the window's sync context is removed while they run
+        $ctx = [Threading.SynchronizationContext]::Current
+        [Threading.SynchronizationContext]::SetSynchronizationContext($null)
         $rows = foreach ($i in $a..$b) {
             $ip = "$net.$i"
             [pscustomobject]@{ IP = $ip; Ping = (New-Object Net.NetworkInformation.Ping).SendPingAsync($ip, 500); Dns = [Net.Dns]::GetHostEntryAsync($ip) }
         }
-        try { [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($rows.Ping)) } catch { }
+        try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($rows.Ping), 5000) } catch { }
         try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($rows.Dns), 8000) } catch { }
+        [Threading.SynchronizationContext]::SetSynchronizationContext($ctx)
         $free = @(); $used = @()
         foreach ($r in $rows) {
             $alive = $r.Ping.Status -eq 'RanToCompletion' -and $r.Ping.Result.Status -eq 'Success'
@@ -476,7 +480,7 @@ function Find-FreeIP {
             Log "FREE: $($free -join ', ')"
             [void][Windows.Forms.MessageBox]::Show("Free (no ping reply, no DNS name):`n`n$(($free | Select-Object -First 10) -join "`n")`n`nTaken addresses are listed in the log.`nAlso make sure nobody has just reserved one.", 'Find free IP')
         } else { Log 'No free addresses in that range.'; [void][Windows.Forms.MessageBox]::Show('No free addresses in that range.', 'Find free IP') }
-    } finally { $form.Cursor = 'Default' }
+    } finally { if ($ctx) { [Threading.SynchronizationContext]::SetSynchronizationContext($ctx) }; $form.Cursor = 'Default' }
 }
 
 # ============================================================ WINDOW
