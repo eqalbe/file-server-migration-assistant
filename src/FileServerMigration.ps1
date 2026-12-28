@@ -440,6 +440,45 @@ function Step-RemoveTasks {
     Log 'Copy tasks removed. Logs stay in C:\Migration on the new server.'
 }
 
+# ============================================================ FIND FREE IP
+# Free = no ping reply AND no DNS name (reverse lookup). Uses .NET only, so it works even
+# when PowerShell modules like DnsClient won't load.
+function Find-FreeIP {
+    $guess = ''
+    try {
+        $src = if (OldServer) { [Net.Dns]::GetHostAddresses((OldServer)) } else { [Net.Dns]::GetHostAddresses($env:COMPUTERNAME) }
+        $v4 = $src | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
+        if ($v4) { $guess = ($v4.ToString() -split '\.')[0..2] -join '.' }
+    } catch { }
+    $in = [Microsoft.VisualBasic.Interaction]::InputBox("Subnet and range to scan.`nFormat:  first-three-octets  start-end`n`nExample:  10.0.5  200-250", 'Find free IP', "$guess 200-250")
+    if (-not $in.Trim()) { return }
+    if ($in.Trim() -notmatch '^(\d+\.\d+\.\d+)\s+(\d+)\s*-\s*(\d+)$') { [void][Windows.Forms.MessageBox]::Show('Use the format:  10.0.5  200-250'); return }
+    $net = $Matches[1]; $a = [int]$Matches[2]; $b = [int]$Matches[3]
+    $form.Cursor = 'WaitCursor'; [Windows.Forms.Application]::DoEvents()
+    try {
+        Log "Find free IP: scanning $net.$a - $net.$b (ping + DNS) ..."
+        $rows = foreach ($i in $a..$b) {
+            $ip = "$net.$i"
+            [pscustomobject]@{ IP = $ip; Ping = (New-Object Net.NetworkInformation.Ping).SendPingAsync($ip, 500); Dns = [Net.Dns]::GetHostEntryAsync($ip) }
+        }
+        try { [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($rows.Ping)) } catch { }
+        try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($rows.Dns), 8000) } catch { }
+        $free = @(); $used = @()
+        foreach ($r in $rows) {
+            $alive = $r.Ping.Status -eq 'RanToCompletion' -and $r.Ping.Result.Status -eq 'Success'
+            $name = ''
+            if ($r.Dns.Status -eq 'RanToCompletion' -and $r.Dns.Result.HostName -and $r.Dns.Result.HostName -ne $r.IP) { $name = $r.Dns.Result.HostName }
+            if ($alive -or $name) { $used += "$($r.IP)  " + $(if ($name) { $name } else { '(answers ping, no DNS name)' }) }
+            else { $free += $r.IP }
+        }
+        foreach ($u in $used) { Log "   taken  $u" }
+        if ($free.Count) {
+            Log "FREE: $($free -join ', ')"
+            [void][Windows.Forms.MessageBox]::Show("Free (no ping reply, no DNS name):`n`n$(($free | Select-Object -First 10) -join "`n")`n`nTaken addresses are listed in the log.`nAlso make sure nobody has just reserved one.", 'Find free IP')
+        } else { Log 'No free addresses in that range.'; [void][Windows.Forms.MessageBox]::Show('No free addresses in that range.', 'Find free IP') }
+    } finally { $form.Cursor = 'Default' }
+}
+
 # ============================================================ WINDOW
 $form = New-Object Windows.Forms.Form
 $form.Text = 'File Server Migration Assistant'
@@ -457,7 +496,10 @@ $txtOld.Add_TextChanged({ $script:Extra = @(); $script:CopyList = @() })
 Add-Label 'New server:' 270; $txtNew = Add-Box 345
 $btnSign = New-Object Windows.Forms.Button; $btnSign.Text = 'Sign in...'; $btnSign.Location = New-Object Drawing.Point(535, 11); $btnSign.Width = 90
 $btnSign.FlatStyle = 'Flat'; $btnSign.ForeColor = 'White'; $top.Controls.Add($btnSign)
-$lblWho = New-Object Windows.Forms.Label; $lblWho.ForeColor = 'White'; $lblWho.AutoSize = $true; $lblWho.Location = New-Object Drawing.Point(635, 16)
+$btnIP = New-Object Windows.Forms.Button; $btnIP.Text = 'Find free IP'; $btnIP.Location = New-Object Drawing.Point(635, 11); $btnIP.Width = 100
+$btnIP.FlatStyle = 'Flat'; $btnIP.ForeColor = 'White'; $top.Controls.Add($btnIP)
+$btnIP.Add_Click({ try { Find-FreeIP } catch { Log "Find free IP failed: $($_.Exception.Message)" } })
+$lblWho = New-Object Windows.Forms.Label; $lblWho.ForeColor = 'White'; $lblWho.AutoSize = $true; $lblWho.Location = New-Object Drawing.Point(750, 16)
 $lblWho.Text = "Using your Windows login ($env:USERNAME)"; $top.Controls.Add($lblWho)
 
 # --- tabs

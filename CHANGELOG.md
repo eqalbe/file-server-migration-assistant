@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.4
+- **Find free IP** button (top bar): scans a range for addresses with no ping reply and no DNS name, using .NET only so it works even when PowerShell modules fail to load. Taken addresses are listed in the log with their names
+
 ## 1.3
 - **Planning mode:** run Check with only the old server filled in to see every drive with its size and used space, before the new server exists
 - New **SizeGB** column on the Check tab
