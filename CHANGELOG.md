@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5
+- **Refresh works after reopening the app:** it finds the copy tasks already running on the new server, so you only need the two server names and Refresh
+
 ## 1.4.1
 - Fixed: Find free IP froze the window (async ping deadlock). Scan now finishes in about 10 seconds and can never hang
 

@@ -237,7 +237,15 @@ function Step-CopyStart {
 }
 
 function Step-CopyRefresh {
-    if (-not $script:CopyList.Count) { return }
+    if (-not $script:CopyList.Count) {
+        # App was reopened or names changed: rebuild the list from the copy tasks already on the new server
+        $existing = @(Invoke-On (NewServer) { Get-ScheduledTask -TaskName 'FSM-Copy-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.TaskName -replace '^FSM-Copy-', '' } })
+        if (-not $existing.Count) { Log "No copy tasks found on $(NewServer). Use 1 Check, then Start copy."; return }
+        Log "Found $($existing.Count) copy task(s) on $(NewServer). Reading sizes from $(OldServer) ..."
+        Step-Check
+        $script:CopyList = @($script:AllItems | Where-Object { $_.Tag -in $existing })
+        $tabs.SelectedIndex = 1
+    }
     $tags = @($script:CopyList.Tag); $drives = @($script:CopyList | Where-Object UsedGB | Select-Object -ExpandProperty Drive)
     $info = Invoke-On (NewServer) {
         param($tags, $drives)
