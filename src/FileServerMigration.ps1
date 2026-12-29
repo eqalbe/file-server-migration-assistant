@@ -498,34 +498,58 @@ function Show-DfsInventory {
     $target = if (NewServer) { NewServer } else { OldServer }
     $watch  = OldServer
     Log "DFS inventory: reading namespaces and replication groups (on $target) ..."
-    $ns = @(); $rg = @()
-    try {
-        $ns = @(Invoke-On $target {
-            $dom = (Get-CimInstance Win32_ComputerSystem).Domain
-            foreach ($r in @(Get-DfsnRoot -Domain $dom -ErrorAction SilentlyContinue)) {
-                $servers = @(); $state = 'OK'
-                try {
-                    $t = @(Get-DfsnRootTarget -Path $r.Path -ErrorAction Stop)
-                    $servers = @($t | ForEach-Object { ([string]$_.TargetPath -split '\\')[2] })
-                    if (@($t | Where-Object { [string]$_.State -ne 'Online' }).Count) { $state = 'Some targets offline' }
-                } catch { $state = 'ERROR: ' + ([string]$_.Exception.Message -replace '\s+', ' ') }
-                [pscustomobject]@{ Kind = 'Namespace'; Name = [string]$r.Path; Servers = ($servers -join ', '); State = $state }
-            }
-        })
-    } catch { Log "DFS inventory: could not read namespaces: $($_.Exception.Message)" }
-    try {
-        $rg = @(Invoke-On $target {
-            if (-not (Get-Command Get-DfsReplicationGroup -ErrorAction SilentlyContinue)) { return }
-            $dom = (Get-CimInstance Win32_ComputerSystem).Domain
-            foreach ($g in @(Get-DfsReplicationGroup -DomainName $dom -ErrorAction SilentlyContinue)) {
-                $m = @(Get-DfsrMember -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.ComputerName })
-                $f = @(Get-DfsReplicatedFolder -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.FolderName })
-                [pscustomobject]@{ Kind = 'Replication'; Name = "$($g.GroupName)  [folders: $($f -join ', ')]"; Servers = ($m -join ', '); State = [string]$g.State }
-            }
-        })
-    } catch { Log "DFS inventory: could not read replication groups: $($_.Exception.Message)" }
-    $data = foreach ($x in @($ns) + @($rg)) {
-        if (-not $x) { continue }
+    # The lookup has to talk to the domain controllers, which a remote session can't do (double hop),
+    # so it runs as a one-time scheduled task on the target under the signed-in account.
+    if (-not $script:Cred) {
+        $script:Cred = Get-Credential -Message "Admin account to run the DFS lookup on $target (DOMAIN\user)"
+        if (-not $script:Cred) { return }
+        $lblWho.Text = "Signed in as $($script:Cred.UserName)"
+    }
+    $job = @'
+$ErrorActionPreference = 'Continue'
+$out = @()
+try {
+    $dom = (Get-CimInstance Win32_ComputerSystem).Domain
+    foreach ($r in @(Get-DfsnRoot -Domain $dom -ErrorAction Stop)) {
+        $servers = @(); $state = 'OK'
+        try {
+            $t = @(Get-DfsnRootTarget -Path $r.Path -ErrorAction Stop)
+            $servers = @($t | ForEach-Object { ([string]$_.TargetPath -split '\\')[2] })
+            if (@($t | Where-Object { [string]$_.State -ne 'Online' }).Count) { $state = 'Some targets offline' }
+        } catch { $state = 'ERROR: ' + ([string]$_.Exception.Message -replace '\s+', ' ') }
+        $out += [pscustomobject]@{ Kind = 'Namespace'; Name = [string]$r.Path; Servers = ($servers -join ', '); State = $state }
+    }
+} catch { $out += [pscustomobject]@{ Kind = 'Namespace'; Name = '(could not list namespaces)'; Servers = ''; State = 'ERROR: ' + $_.Exception.Message } }
+try {
+    foreach ($g in @(Get-DfsReplicationGroup -DomainName $dom -ErrorAction Stop)) {
+        $m = @(Get-DfsrMember -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.ComputerName })
+        $f = @(Get-DfsReplicatedFolder -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.FolderName })
+        $out += [pscustomobject]@{ Kind = 'Replication'; Name = "$($g.GroupName)  [folders: $($f -join ', ')]"; Servers = ($m -join ', '); State = [string]$g.State }
+    }
+} catch { $out += [pscustomobject]@{ Kind = 'Replication'; Name = '(could not list replication groups)'; Servers = ''; State = 'ERROR: ' + $_.Exception.Message } }
+$out | Export-Csv C:\Migration\dfs-inventory.tmp -NoTypeInformation -Encoding UTF8
+Move-Item C:\Migration\dfs-inventory.tmp C:\Migration\dfs-inventory.csv -Force
+'@
+    $user = $script:Cred.UserName; $pass = $script:Cred.GetNetworkCredential().Password
+    Invoke-On $target {
+        param($job, $user, $pass)
+        New-Item C:\Migration -ItemType Directory -Force | Out-Null
+        Remove-Item C:\Migration\dfs-inventory.csv -ErrorAction SilentlyContinue
+        Set-Content C:\Migration\dfs-inventory.ps1 $job -Encoding UTF8
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\Migration\dfs-inventory.ps1'
+        Register-ScheduledTask -TaskName 'FSM-DfsInventory' -Action $action -User $user -Password $pass -RunLevel Highest -Force | Out-Null
+        Start-ScheduledTask -TaskName 'FSM-DfsInventory'
+    } @($job, $user, $pass)
+    $pass = $null
+    $data = $null
+    foreach ($i in 1..90) {      # up to 3 minutes
+        Start-Sleep -Seconds 2; [Windows.Forms.Application]::DoEvents()
+        $data = Invoke-On $target { if (Test-Path C:\Migration\dfs-inventory.csv) { Import-Csv C:\Migration\dfs-inventory.csv } }
+        if ($data) { break }
+    }
+    Invoke-On $target { Unregister-ScheduledTask -TaskName 'FSM-DfsInventory' -Confirm:$false -ErrorAction SilentlyContinue }
+    if (-not $data) { Log "DFS inventory: no result from $target after 3 minutes. Check that the DFS Management tools are installed there."; return }
+    $data = foreach ($x in @($data)) {
         $uses = if ((@(([string]$x.Servers) -split ',\s*')) -contains $watch) { 'YES' } else { '' }
         [pscustomobject]@{ Kind = $x.Kind; Name = $x.Name; Servers = $x.Servers; UsesOld = $uses; State = $x.State }
     }

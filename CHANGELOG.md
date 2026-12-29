@@ -1,7 +1,7 @@
 # Changelog
 
 ## 1.7.1
-- Fixed: DFS inventory error "Value cannot be null"
+- Fixed: DFS inventory came back empty or failed with "Value cannot be null". The lookup now runs as a one-time scheduled task on the server (same way as the copy), avoiding the remote-session double hop
 - Fixed: Cutover checklist showed as one long line
 - Errors now log the line they came from, to make problems easier to report
 
