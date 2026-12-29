@@ -389,11 +389,11 @@ function Step-Verify {
                                Sddl = (Get-Acl $p -ErrorAction SilentlyContinue).Sddl
                                Files = @($files | ForEach-Object { [pscustomobject]@{ Rel = $_.FullName.Substring($p.TrimEnd('\').Length); Hash = (Get-FileHash $_.FullName).Hash } }) }
         }
-    } @(,@($old.Path))
+    } @(,@($old.Path | Sort-Object -Unique))
     $newFacts = Invoke-On (NewServer) {
         param($old, $oldFacts)
         foreach ($s in $old) {
-            $f = $oldFacts | Where-Object Path -eq $s.Path
+            $f = $oldFacts | Where-Object Path -eq $s.Path | Select-Object -First 1
             $acc = @(Get-SmbShareAccess -Name $s.Name -ErrorAction SilentlyContinue | ForEach-Object { "$($_.AccountName)|$($_.AccessControlType)|$($_.AccessRight)" } | Sort-Object)
             $match = 0
             foreach ($x in $f.Files) { $h = (Get-FileHash ($s.Path.TrimEnd('\') + $x.Rel) -ErrorAction SilentlyContinue).Hash; if ($h -eq $x.Hash) { $match++ } }
@@ -405,7 +405,11 @@ function Step-Verify {
         }
     } @($old, $oldFacts)
     $rows = foreach ($s in $old) {
-        $n = $newFacts | Where-Object Name -eq $s.Name; $f = $oldFacts | Where-Object Path -eq $s.Path
+        $n = $newFacts | Where-Object Name -eq $s.Name; $f = $oldFacts | Where-Object Path -eq $s.Path | Select-Object -First 1
+        if ($s.Path -match '^C:\\DFSRoots') {
+            [pscustomobject]@{ Status = 'DFS ROOT'; Share = $s.Name; Issues = 'Namespace root - moves with the namespace, not copied'; TopLevelOld = $f.Top; TopLevelNew = ''; SampleHashes = '' }
+            continue
+        }
         $issues = @()
         if (-not $n.Exists)        { $issues += 'share missing' }
         if (-not $n.SamePerms)     { $issues += 'share permissions differ' }

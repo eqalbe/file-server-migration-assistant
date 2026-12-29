@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.1
+- Verify: shares that point at the same folder no longer show false warnings ("1 1 vs 1")
+- Verify: DFS namespace roots show as DFS ROOT instead of FAIL
+
 ## 1.6
 - **Failed files** button on the Copy tab: lists every file robocopy could not copy, with the reason in plain English (in use, access denied, antivirus, path too long...), and saves it as a CSV
 
