@@ -281,8 +281,8 @@ function Step-CopyFailed {
     # Lists every file robocopy could not copy, from the logs on the new server, with a plain-English reason
     $rows = Invoke-On (NewServer) {
         $why = @{ '5' = 'Access denied'; '32' = 'File in use'; '33' = 'File locked'; '225' = 'Blocked by antivirus (virus/unwanted file)'
-                  '2' = 'File disappeared during copy'; '3' = 'Path not found'; '206' = 'Path too long'; '1920' = 'File cannot be accessed (cloud/placeholder)'
-                  '1392' = 'File is corrupted on the source'; '5010' = 'Thumbs.db / system file (harmless)'; '112' = 'Disk full' }
+                  '2' = 'File disappeared during copy'; '3' = 'Path not found'; '206' = 'Path too long'
+                  '1392' = 'File is corrupted on the source'; '5010' = 'Thumbs.db / system file (harmless)'; '112' = 'Disk full'; '1232' = 'Network location unreachable (folder is a link to another server?)'; '1920' = 'File cannot be accessed' }
         Get-ChildItem C:\Migration\*.log -ErrorAction SilentlyContinue | ForEach-Object {
             $log = $_
             Select-String -Path $log.FullName -Pattern 'ERROR (\d+) \(0x[0-9A-Fa-f]+\) [^\\]*?([A-Za-z]:\\.*|\\\\.*)$' | ForEach-Object {
