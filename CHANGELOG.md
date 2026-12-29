@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.6
+- **Failed files** button on the Copy tab: lists every file robocopy could not copy, with the reason in plain English (in use, access denied, antivirus, path too long...), and saves it as a CSV
+
 ## 1.5
 - **Refresh works after reopening the app:** it finds the copy tasks already running on the new server, so you only need the two server names and Refresh
 

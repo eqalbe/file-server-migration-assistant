@@ -277,6 +277,30 @@ function Step-CopyRefresh {
     $lblCopy.Text = "Last refreshed $(Get-Date -Format 'h:mm:ss tt')"
 }
 
+function Step-CopyFailed {
+    # Lists every file robocopy could not copy, from the logs on the new server, with a plain-English reason
+    $rows = Invoke-On (NewServer) {
+        $why = @{ '5' = 'Access denied'; '32' = 'File in use'; '33' = 'File locked'; '225' = 'Blocked by antivirus (virus/unwanted file)'
+                  '2' = 'File disappeared during copy'; '3' = 'Path not found'; '206' = 'Path too long'; '1920' = 'File cannot be accessed (cloud/placeholder)'
+                  '1392' = 'File is corrupted on the source'; '5010' = 'Thumbs.db / system file (harmless)'; '112' = 'Disk full' }
+        Get-ChildItem C:\Migration\*.log -ErrorAction SilentlyContinue | ForEach-Object {
+            $log = $_
+            Select-String -Path $log.FullName -Pattern 'ERROR (\d+) \(0x[0-9A-Fa-f]+\) (\w[\w ]*?) (\S.*)$' | ForEach-Object {
+                $code = $_.Matches[0].Groups[1].Value
+                $path = $_.Matches[0].Groups[3].Value.Trim()
+                [pscustomobject]@{ Log = $log.BaseName; Code = $code; Reason = $(if ($why[$code]) { $why[$code] } else { 'Other (see log)' }); File = $path }
+            }
+        }
+    }
+    # The same file can be retried and logged more than once; keep one row per file
+    $rows = @($rows | Sort-Object Log, File -Unique)
+    if (-not $rows.Count) { Log "No failed files in the logs on $(NewServer)."; return }
+    Show-Rows $gridCopy ($rows | Select-Object Log, Code, Reason, File)
+    $rows | Select-Object Log, Code, Reason, File | Export-Csv (Join-Path $OutDir "$(NewServer)-failed-files.csv") -NoTypeInformation
+    foreach ($g in ($rows | Group-Object Reason | Sort-Object Count -Descending)) { Log "   $($g.Count) x $($g.Name)" }
+    Log "Failed files: $($rows.Count). Saved to $OutDir\$(NewServer)-failed-files.csv. Click Refresh to go back to progress. The final copy at cutover retries all of these."
+}
+
 function Step-CopyStop {
     $tags = @($script:CopyList.Tag)
     Invoke-On (NewServer) { param($tags) foreach ($t in $tags) { Stop-ScheduledTask -TaskName "FSM-Copy-$t" -ErrorAction SilentlyContinue } } @(,$tags)
@@ -535,7 +559,7 @@ function New-Step($title, $help, $buttons) {
 $s1 = New-Step '1  Check' 'Compares the two servers: which drives and folders to copy, and whether the new server has room. Leave New server empty to just plan a new build. Nothing is changed. Use Add folder for anything on C: that is not shared.' @(
     @('Run check', { Busy -OldOnly { Step-Check } }), @('Add folder...', { Busy -OldOnly { Step-AddFolder } }))
 $s2 = New-Step '2  Copy' 'Copies each drive with robocopy (permissions included). It runs on the new server, so it keeps going if you close this app. Run it again any time to copy only what changed.' @(
-    @('Start copy', { Busy { Step-CopyStart } }), @('Refresh', { Busy { Step-CopyRefresh } }), @('Stop', { Busy { Step-CopyStop } }))
+    @('Start copy', { Busy { Step-CopyStart } }), @('Refresh', { Busy { Step-CopyRefresh } }), @('Failed files', { Busy { Step-CopyFailed } }), @('Stop', { Busy { Step-CopyStop } }))
 $s3 = New-Step '3  Shares' 'Recreates the old shares on the new server with the same permissions, access-based enumeration and offline-files settings.' @(
     @('Preview', { Busy { Step-SharesPreview } }), @('Create shares', { Busy { Step-SharesCreate } }))
 $s4 = New-Step '4  Verify' 'Checks every share: exists, same share and folder permissions, same number of top-level items, and sample files are identical.' @(
