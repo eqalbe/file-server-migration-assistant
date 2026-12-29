@@ -48,6 +48,7 @@ function Busy([scriptblock]$Work, [switch]$OldOnly) {
     catch {
         $m = $_.Exception.Message
         Log "ERROR: $m"
+        if ($_.InvocationInfo) { Log "   at line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" }
         $hint = if ($m -match 'access.?denied|Access is denied') {
                     "Your account isn't an administrator on that server.`n`nClick 'Sign in...' (top of the window) and use an account that is a local admin on BOTH servers, for example your DOMAIN\admin account."
                 } elseif ($m -match 'cannot find the computer|cannot be resolved|could not resolve|WinRM cannot complete|network path') {
@@ -497,32 +498,38 @@ function Show-DfsInventory {
     $target = if (NewServer) { NewServer } else { OldServer }
     $watch  = OldServer
     Log "DFS inventory: reading namespaces and replication groups (on $target) ..."
-    $data = Invoke-On $target {
-        param($watch)
-        $dom = (Get-CimInstance Win32_ComputerSystem).Domain
-        $ns = foreach ($r in @(Get-DfsnRoot -Domain $dom -ErrorAction SilentlyContinue)) {
-            try {
-                $t = @(Get-DfsnRootTarget -Path $r.Path -ErrorAction Stop)
-                $servers = @($t | ForEach-Object { ($_.TargetPath -split '\\')[2] })
-                [pscustomobject]@{ Kind = 'Namespace'; Name = $r.Path; Servers = ($servers -join ', ')
-                                   UsesOld = $(if ($servers -contains $watch) { 'YES' } else { '' })
-                                   State = $(if (@($t | Where-Object State -ne 'Online').Count) { 'Some targets offline' } else { 'OK' }) }
-            } catch {
-                [pscustomobject]@{ Kind = 'Namespace'; Name = $r.Path; Servers = ''; UsesOld = ''; State = "ERROR: $($_.Exception.Message -replace '\s+',' ')" }
+    $ns = @(); $rg = @()
+    try {
+        $ns = @(Invoke-On $target {
+            $dom = (Get-CimInstance Win32_ComputerSystem).Domain
+            foreach ($r in @(Get-DfsnRoot -Domain $dom -ErrorAction SilentlyContinue)) {
+                $servers = @(); $state = 'OK'
+                try {
+                    $t = @(Get-DfsnRootTarget -Path $r.Path -ErrorAction Stop)
+                    $servers = @($t | ForEach-Object { ([string]$_.TargetPath -split '\\')[2] })
+                    if (@($t | Where-Object { [string]$_.State -ne 'Online' }).Count) { $state = 'Some targets offline' }
+                } catch { $state = 'ERROR: ' + ([string]$_.Exception.Message -replace '\s+', ' ') }
+                [pscustomobject]@{ Kind = 'Namespace'; Name = [string]$r.Path; Servers = ($servers -join ', '); State = $state }
             }
-        }
-        $rg = @()
-        if (Get-Command Get-DfsReplicationGroup -ErrorAction SilentlyContinue) {
-            $rg = foreach ($g in @(Get-DfsReplicationGroup -DomainName $dom -ErrorAction SilentlyContinue)) {
-                $m = @(Get-DfsrMember -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object ComputerName)
-                $f = @(Get-DfsReplicatedFolder -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object FolderName)
-                [pscustomobject]@{ Kind = 'Replication'; Name = "$($g.GroupName)  [folders: $($f -join ', ')]"; Servers = ($m -join ', ')
-                                   UsesOld = $(if ($m -contains $watch) { 'YES' } else { '' }); State = [string]$g.State }
+        })
+    } catch { Log "DFS inventory: could not read namespaces: $($_.Exception.Message)" }
+    try {
+        $rg = @(Invoke-On $target {
+            if (-not (Get-Command Get-DfsReplicationGroup -ErrorAction SilentlyContinue)) { return }
+            $dom = (Get-CimInstance Win32_ComputerSystem).Domain
+            foreach ($g in @(Get-DfsReplicationGroup -DomainName $dom -ErrorAction SilentlyContinue)) {
+                $m = @(Get-DfsrMember -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.ComputerName })
+                $f = @(Get-DfsReplicatedFolder -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.FolderName })
+                [pscustomobject]@{ Kind = 'Replication'; Name = "$($g.GroupName)  [folders: $($f -join ', ')]"; Servers = ($m -join ', '); State = [string]$g.State }
             }
-        }
-        @($ns) + @($rg)
-    } @($watch)
-    $rows = @($data | Select-Object Kind, Name, Servers, UsesOld, State | Sort-Object @{e={$_.UsesOld -ne 'YES'}}, Kind, Name)
+        })
+    } catch { Log "DFS inventory: could not read replication groups: $($_.Exception.Message)" }
+    $data = foreach ($x in @($ns) + @($rg)) {
+        if (-not $x) { continue }
+        $uses = if ((@(([string]$x.Servers) -split ',\s*')) -contains $watch) { 'YES' } else { '' }
+        [pscustomobject]@{ Kind = $x.Kind; Name = $x.Name; Servers = $x.Servers; UsesOld = $uses; State = $x.State }
+    }
+    $rows = @($data | Select-Object Kind, Name, Servers, UsesOld, State | Sort-Object @{Expression={$_.UsesOld -ne 'YES'}}, Kind, Name)
     if (-not $rows.Count) { Log 'No namespaces found. Run it with a server that has the DFS Management tools in New server.'; return }
     $file = Join-Path $OutDir "dfs-inventory-$(Get-Date -Format yyyyMMdd_HHmm).csv"
     $rows | Export-Csv $file -NoTypeInformation
@@ -650,7 +657,7 @@ foreach ($b in @(@("Who's connected", { Busy { Step-WhoIsConnected } }), @('DFS 
     $btn = New-Object Windows.Forms.Button; $btn.Text = $b[0]; $btn.Height = 30; $btn.Width = 140; $btn.Add_Click($b[1]); $bar5.Controls.Add($btn)
 }
 $p5.Controls.Add($txtCut); $p5.Controls.Add($bar5); $tabs.TabPages.Add($p5)
-$tabs.Add_SelectedIndexChanged({ if ($tabs.SelectedIndex -eq 4) { $txtCut.Text = Get-CutoverText } })
+$tabs.Add_SelectedIndexChanged({ if ($tabs.SelectedIndex -eq 4) { $txtCut.Text = (Get-CutoverText) -replace "`r?`n", "`r`n" } })
 
 # --- log at the bottom
 $logBox = New-Object Windows.Forms.TextBox; $logBox.Multiline = $true; $logBox.ReadOnly = $true; $logBox.ScrollBars = 'Vertical'

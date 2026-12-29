@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.1
+- Fixed: DFS inventory error "Value cannot be null"
+- Fixed: Cutover checklist showed as one long line
+- Errors now log the line they came from, to make problems easier to report
+
 ## 1.7
 - **DFS inventory** button (5 Cutover tab): read-only list of every domain namespace with its root servers and every replication group with its members. Rows that use the old server are highlighted, broken namespaces in red. Saved as CSV
 
