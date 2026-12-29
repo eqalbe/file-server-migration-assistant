@@ -285,9 +285,9 @@ function Step-CopyFailed {
                   '1392' = 'File is corrupted on the source'; '5010' = 'Thumbs.db / system file (harmless)'; '112' = 'Disk full' }
         Get-ChildItem C:\Migration\*.log -ErrorAction SilentlyContinue | ForEach-Object {
             $log = $_
-            Select-String -Path $log.FullName -Pattern 'ERROR (\d+) \(0x[0-9A-Fa-f]+\) (\w[\w ]*?) (\S.*)$' | ForEach-Object {
+            Select-String -Path $log.FullName -Pattern 'ERROR (\d+) \(0x[0-9A-Fa-f]+\) [^\\]*?([A-Za-z]:\\.*|\\\\.*)$' | ForEach-Object {
                 $code = $_.Matches[0].Groups[1].Value
-                $path = $_.Matches[0].Groups[3].Value.Trim()
+                $path = $_.Matches[0].Groups[2].Value.Trim()
                 [pscustomobject]@{ Log = $log.BaseName; Code = $code; Reason = $(if ($why[$code]) { $why[$code] } else { 'Other (see log)' }); File = $path }
             }
         }
