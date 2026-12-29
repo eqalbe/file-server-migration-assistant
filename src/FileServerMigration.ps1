@@ -383,15 +383,27 @@ function Step-Verify {
     $old = @(Get-OldShares)
     $oldFacts = Invoke-On (OldServer) {
         param($paths)
+            # Permissions as a sorted list of SID|rights|type|inheritance, so order and hidden flags don't count
+            function AclKey($path) {
+                $a = Get-Acl $path -ErrorAction SilentlyContinue; if (-not $a) { return '' }
+                (@($a.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | ForEach-Object {
+                    "$($_.IdentityReference)|$([int]$_.FileSystemRights)|$($_.AccessControlType)|$($_.InheritanceFlags)|$($_.PropagationFlags)" }) | Sort-Object -Unique) -join ';'
+            }
         foreach ($p in $paths) {
             $files = @(Get-ChildItem $p -Recurse -File -Depth 2 -ErrorAction SilentlyContinue | Where-Object Length -lt 50MB | Select-Object -First 3)
             [pscustomobject]@{ Path = $p; Top = @(Get-ChildItem $p -Force -ErrorAction SilentlyContinue).Count
-                               Sddl = (Get-Acl $p -ErrorAction SilentlyContinue).Sddl
+                               Sddl = AclKey $p
                                Files = @($files | ForEach-Object { [pscustomobject]@{ Rel = $_.FullName.Substring($p.TrimEnd('\').Length); Hash = (Get-FileHash $_.FullName).Hash } }) }
         }
     } @(,@($old.Path | Sort-Object -Unique))
     $newFacts = Invoke-On (NewServer) {
         param($old, $oldFacts)
+            # Permissions as a sorted list of SID|rights|type|inheritance, so order and hidden flags don't count
+            function AclKey($path) {
+                $a = Get-Acl $path -ErrorAction SilentlyContinue; if (-not $a) { return '' }
+                (@($a.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | ForEach-Object {
+                    "$($_.IdentityReference)|$([int]$_.FileSystemRights)|$($_.AccessControlType)|$($_.InheritanceFlags)|$($_.PropagationFlags)" }) | Sort-Object -Unique) -join ';'
+            }
         foreach ($s in $old) {
             $f = $oldFacts | Where-Object Path -eq $s.Path | Select-Object -First 1
             $acc = @(Get-SmbShareAccess -Name $s.Name -ErrorAction SilentlyContinue | ForEach-Object { "$($_.AccountName)|$($_.AccessControlType)|$($_.AccessRight)" } | Sort-Object)
@@ -400,7 +412,7 @@ function Step-Verify {
             [pscustomobject]@{ Name = $s.Name; Exists = [bool](Get-SmbShare -Name $s.Name -ErrorAction SilentlyContinue)
                                SamePerms = (($acc -join ';') -eq ($s.Access -join ';'))
                                Top = @(Get-ChildItem $s.Path -Force -ErrorAction SilentlyContinue).Count
-                               SameNtfs = ((Get-Acl $s.Path -ErrorAction SilentlyContinue).Sddl -eq $f.Sddl)
+                               SameNtfs = ((AclKey $s.Path) -eq $f.Sddl)
                                Hashes = "$match/$(@($f.Files).Count)" }
         }
     } @($old, $oldFacts)

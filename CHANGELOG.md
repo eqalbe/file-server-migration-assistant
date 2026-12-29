@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.6.1
+- Verify: folder permissions are compared entry by entry (by SID), so a different order or hidden flags no longer show as a difference
 - Verify: shares that point at the same folder no longer show false warnings ("1 1 vs 1")
 - Verify: DFS namespace roots show as DFS ROOT instead of FAIL
 
