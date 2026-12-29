@@ -490,6 +490,59 @@ function Step-RemoveTasks {
     Log 'Copy tasks removed. Logs stay in C:\Migration on the new server.'
 }
 
+# ============================================================ DFS INVENTORY
+# Read-only: every domain namespace with its root servers, and every replication group with its members.
+# Runs on the New server if filled in (it needs the DFS Management tools), otherwise on the Old server.
+function Show-DfsInventory {
+    $target = if (NewServer) { NewServer } else { OldServer }
+    $watch  = OldServer
+    Log "DFS inventory: reading namespaces and replication groups (on $target) ..."
+    $data = Invoke-On $target {
+        param($watch)
+        $dom = (Get-CimInstance Win32_ComputerSystem).Domain
+        $ns = foreach ($r in @(Get-DfsnRoot -Domain $dom -ErrorAction SilentlyContinue)) {
+            try {
+                $t = @(Get-DfsnRootTarget -Path $r.Path -ErrorAction Stop)
+                $servers = @($t | ForEach-Object { ($_.TargetPath -split '\\')[2] })
+                [pscustomobject]@{ Kind = 'Namespace'; Name = $r.Path; Servers = ($servers -join ', ')
+                                   UsesOld = $(if ($servers -contains $watch) { 'YES' } else { '' })
+                                   State = $(if (@($t | Where-Object State -ne 'Online').Count) { 'Some targets offline' } else { 'OK' }) }
+            } catch {
+                [pscustomobject]@{ Kind = 'Namespace'; Name = $r.Path; Servers = ''; UsesOld = ''; State = "ERROR: $($_.Exception.Message -replace '\s+',' ')" }
+            }
+        }
+        $rg = @()
+        if (Get-Command Get-DfsReplicationGroup -ErrorAction SilentlyContinue) {
+            $rg = foreach ($g in @(Get-DfsReplicationGroup -DomainName $dom -ErrorAction SilentlyContinue)) {
+                $m = @(Get-DfsrMember -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object ComputerName)
+                $f = @(Get-DfsReplicatedFolder -GroupName $g.GroupName -DomainName $dom -ErrorAction SilentlyContinue | ForEach-Object FolderName)
+                [pscustomobject]@{ Kind = 'Replication'; Name = "$($g.GroupName)  [folders: $($f -join ', ')]"; Servers = ($m -join ', ')
+                                   UsesOld = $(if ($m -contains $watch) { 'YES' } else { '' }); State = [string]$g.State }
+            }
+        }
+        @($ns) + @($rg)
+    } @($watch)
+    $rows = @($data | Select-Object Kind, Name, Servers, UsesOld, State | Sort-Object @{e={$_.UsesOld -ne 'YES'}}, Kind, Name)
+    if (-not $rows.Count) { Log 'No namespaces found. Run it with a server that has the DFS Management tools in New server.'; return }
+    $file = Join-Path $OutDir "dfs-inventory-$(Get-Date -Format yyyyMMdd_HHmm).csv"
+    $rows | Export-Csv $file -NoTypeInformation
+    $ns = @($rows | Where-Object Kind -eq 'Namespace')
+    Log "DFS inventory: $($ns.Count) namespaces ($(@($ns | Where-Object UsesOld).Count) use $watch, $(@($ns | Where-Object { $_.State -like 'ERROR*' }).Count) with errors), $(@($rows | Where-Object Kind -eq 'Replication').Count) replication groups. Saved $file"
+
+    $w = New-Object Windows.Forms.Form; $w.Text = "DFS inventory - rows marked YES use $watch"; $w.Size = New-Object Drawing.Size(1100, 650); $w.StartPosition = 'CenterParent'
+    $g = New-Object Windows.Forms.DataGridView; $g.Dock = 'Fill'; $g.ReadOnly = $true; $g.AllowUserToAddRows = $false; $g.RowHeadersVisible = $false
+    $g.BackgroundColor = 'White'; $g.AutoSizeColumnsMode = 'AllCells'; $w.Controls.Add($g)
+    $w.Add_Shown({
+        Show-Rows $g $rows
+        foreach ($r in $g.Rows) {
+            $st = [string]$r.Cells['State'].Value
+            if ($st -like 'ERROR*') { $r.DefaultCellStyle.BackColor = [Drawing.Color]::FromArgb(248,215,218) }
+            elseif ([string]$r.Cells['UsesOld'].Value -eq 'YES') { $r.DefaultCellStyle.BackColor = [Drawing.Color]::FromArgb(255,243,205) }
+        }
+    })
+    [void]$w.ShowDialog($form)
+}
+
 # ============================================================ FIND FREE IP
 # Free = no ping reply AND no DNS name (reverse lookup). Uses .NET only, so it works even
 # when PowerShell modules like DnsClient won't load.
@@ -593,7 +646,7 @@ $p5 = New-Object Windows.Forms.TabPage; $p5.Text = '5  Cutover'; $p5.Padding = N
 $txtCut = New-Object Windows.Forms.TextBox; $txtCut.Multiline = $true; $txtCut.ReadOnly = $true; $txtCut.ScrollBars = 'Vertical'
 $txtCut.Dock = 'Fill'; $txtCut.Font = New-Object Drawing.Font('Consolas', 10); $txtCut.BackColor = 'White'
 $bar5 = New-Object Windows.Forms.FlowLayoutPanel; $bar5.Dock = 'Top'; $bar5.Height = 40
-foreach ($b in @(@("Who's connected", { Busy { Step-WhoIsConnected } }), @('Final copy', { Busy { Step-CopyStart; $tabs.SelectedIndex = 1 } }), @('Remove copy tasks', { Busy { Step-RemoveTasks } }))) {
+foreach ($b in @(@("Who's connected", { Busy { Step-WhoIsConnected } }), @('DFS inventory', { Busy -OldOnly { Show-DfsInventory } }), @('Final copy', { Busy { Step-CopyStart; $tabs.SelectedIndex = 1 } }), @('Remove copy tasks', { Busy { Step-RemoveTasks } }))) {
     $btn = New-Object Windows.Forms.Button; $btn.Text = $b[0]; $btn.Height = 30; $btn.Width = 140; $btn.Add_Click($b[1]); $bar5.Controls.Add($btn)
 }
 $p5.Controls.Add($txtCut); $p5.Controls.Add($bar5); $tabs.TabPages.Add($p5)

@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.7
+- **DFS inventory** button (5 Cutover tab): read-only list of every domain namespace with its root servers and every replication group with its members. Rows that use the old server are highlighted, broken namespaces in red. Saved as CSV
+
 ## 1.6.2
 - Check: a drive that is already copied shows OK (already copied) instead of "Not enough space"
 
