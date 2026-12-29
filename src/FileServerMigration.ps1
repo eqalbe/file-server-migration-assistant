@@ -99,7 +99,7 @@ function Get-TickedItems {
     $gridCheck.EndEdit() | Out-Null
     $dt = $gridCheck.DataSource
     if (-not $dt) { return @() }
-    $dests = @($dt.Rows | Where-Object { $_['Copy'] -eq $true -and $_['Status'] -eq 'OK' } | ForEach-Object { [string]$_['Dest'] })
+    $dests = @($dt.Rows | Where-Object { $_['Copy'] -eq $true -and [string]$_['Status'] -like 'OK*' } | ForEach-Object { [string]$_['Dest'] })
     @($script:AllItems | Where-Object { $_.Dest -in $dests })
 }
 
@@ -130,7 +130,7 @@ function Step-Check {
     }
     $n = if (-not $new) { @() } else { Invoke-On $new {
         Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } |
-            Select-Object DriveLetter, @{n='FreeGB';e={[math]::Round($_.SizeRemaining/1GB)}}
+            Select-Object DriveLetter, @{n='FreeGB';e={[math]::Round($_.SizeRemaining/1GB)}}, @{n='UsedGB';e={[math]::Round(($_.Size-$_.SizeRemaining)/1GB)}}
     } }
     $script:OldIP = $o.IP; $script:OldGW = $o.GW
 
@@ -167,11 +167,13 @@ function Step-Check {
         $nv = $n | Where-Object DriveLetter -eq $i.Drive
         $status = if (-not $new) { 'Plan' }
                   elseif (-not $nv) { "No $($i.Drive): drive on $new" }
-                  elseif ($i.UsedGB -and $nv.FreeGB -lt $i.UsedGB) { "Not enough space on $new" }
+                  elseif ($i.UsedGB -and ($nv.FreeGB + $nv.UsedGB) -lt $i.UsedGB) { "Not enough space on $new" }
+                  elseif ($i.UsedGB -and $nv.UsedGB -ge 0.8 * $i.UsedGB) { 'OK (already copied)' }
+                  elseif ($i.UsedGB -and $nv.FreeGB -lt $i.UsedGB - $nv.UsedGB) { "Not enough space on $new" }
                   else { 'OK' }
         $i | Add-Member -NotePropertyName Status -NotePropertyValue $status -Force
         if (-not $i.PSObject.Properties['Shared']) { $i | Add-Member -NotePropertyName Shared -NotePropertyValue $(if ($i.UsedGB) { 'Drive' } else { '' }) -Force }
-        $i | Add-Member -NotePropertyName Copy -NotePropertyValue ($status -eq 'OK') -PassThru -Force
+        $i | Add-Member -NotePropertyName Copy -NotePropertyValue ($status -like 'OK*') -PassThru -Force
     }
     $script:AllItems = @($rows)
     $script:CopyList = @($rows | Where-Object Copy)
