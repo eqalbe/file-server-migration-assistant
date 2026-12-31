@@ -394,7 +394,7 @@ function Step-Verify {
             }
         foreach ($p in $paths) {
             $files = @(Get-ChildItem $p -Recurse -File -Depth 2 -ErrorAction SilentlyContinue | Where-Object Length -lt 50MB | Select-Object -First 3)
-            [pscustomobject]@{ Path = $p; Top = @(Get-ChildItem $p -Force -ErrorAction SilentlyContinue).Count
+            [pscustomobject]@{ Path = $p; Top = @(Get-ChildItem $p -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'DfsrPrivate','System Volume Information','$RECYCLE.BIN' }).Count
                                Sddl = AclKey $p
                                Files = @($files | ForEach-Object { [pscustomobject]@{ Rel = $_.FullName.Substring($p.TrimEnd('\').Length); Hash = (Get-FileHash $_.FullName).Hash } }) }
         }
@@ -414,7 +414,7 @@ function Step-Verify {
             foreach ($x in $f.Files) { $h = (Get-FileHash ($s.Path.TrimEnd('\') + $x.Rel) -ErrorAction SilentlyContinue).Hash; if ($h -eq $x.Hash) { $match++ } }
             [pscustomobject]@{ Name = $s.Name; Exists = [bool](Get-SmbShare -Name $s.Name -ErrorAction SilentlyContinue)
                                SamePerms = (($acc -join ';') -eq ($s.Access -join ';'))
-                               Top = @(Get-ChildItem $s.Path -Force -ErrorAction SilentlyContinue).Count
+                               Top = @(Get-ChildItem $s.Path -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'DfsrPrivate','System Volume Information','$RECYCLE.BIN' }).Count
                                SameNtfs = ((AclKey $s.Path) -eq $f.Sddl)
                                Hashes = "$match/$(@($f.Files).Count)" }
         }

@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.7.2
+- Verify: top-level counts ignore DfsrPrivate, System Volume Information and $RECYCLE.BIN (the copy skips them on purpose), so DFS Replication folders no longer show "N vs N-1"
+
 ## 1.7.1
 - Fixed: DFS inventory came back empty or failed with "Value cannot be null". The lookup now runs as a one-time scheduled task on the server (same way as the copy), avoiding the remote-session double hop
 - Fixed: Cutover checklist showed as one long line
